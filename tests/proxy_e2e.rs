@@ -1,7 +1,7 @@
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -1652,14 +1652,21 @@ async fn response_body_idle_timeout_stops_stalled_upstream_response() {
 async fn request_body_idle_timeout_aborts_stalled_upstream_request() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let upstream = listener.local_addr().unwrap();
-    let (request_tx, request_rx) = oneshot::channel();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_inner = accepts.clone();
     let upstream_task = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let _ = read_head(&mut stream).await;
-        request_tx.send(()).unwrap();
-        let mut body = Vec::new();
-        let _ = timeout(Duration::from_secs(3), stream.read_to_end(&mut body)).await;
-        assert!(body.len() < 10);
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            accepts_inner.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let _ = read_head(&mut stream).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
     });
     let _upstream_task = TaskGuard(upstream_task);
     let rook = spawn_rook(&[upstream], "", "").await;
@@ -1668,10 +1675,6 @@ async fn request_body_idle_timeout_aborts_stalled_upstream_request() {
     stream
         .write_all(b"POST /stall HTTP/1.1\r\nHost: example.com\r\nContent-Length: 10\r\n\r\nabc")
         .await
-        .unwrap();
-    timeout(IO_TIMEOUT, request_rx)
-        .await
-        .expect("upstream did not receive stalled request")
         .unwrap();
     let response = read_response(&mut stream).await;
     assert_error_response(&response, 504, upstream);
@@ -1684,6 +1687,20 @@ async fn request_body_idle_timeout_aborts_stalled_upstream_request() {
         elapsed < Duration::from_millis(2200),
         "request body idle timeout was not enforced: {elapsed:?}"
     );
+    // A small body is buffered before it goes upstream; a stalled one
+    // never reaches the upstream at all, so no upstream slot is held.
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        0,
+        "the stalled buffered upload reached the upstream"
+    );
+    // The slot was never taken: a follow-up request succeeds.
+    let after = send_bytes(
+        rook.addr,
+        b"GET /after HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(after.status, 200);
 }
 
 #[cfg(unix)]
@@ -4220,4 +4237,141 @@ async fn an_early_upstream_response_does_not_rewrite_a_413() {
         .await
         .expect("the 413 must arrive");
     assert_eq!(response.status, 413, "the cap, not the upstream's death");
+}
+
+/// (raw head, body) pairs captured by the head-capture mock.
+type HeadCaptures = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+/// A mock upstream that captures each request's raw head and body,
+/// then answers 200.
+async fn spawn_head_capture_upstream() -> (SocketAddr, TaskGuard, HeadCaptures) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captures: HeadCaptures = Arc::new(Mutex::new(Vec::new()));
+    let captures_inner = captures.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let captures = captures_inner.clone();
+            tokio::spawn(async move {
+                let (head, leftover) = read_head(&mut stream).await;
+                let raw = String::from_utf8(head).unwrap();
+                let body = read_request_body(&mut stream, &raw, leftover).await;
+                captures.lock().unwrap().push((raw.clone(), body));
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+    (addr, TaskGuard(task), captures)
+}
+
+#[tokio::test]
+async fn a_small_buffered_post_keeps_its_content_length() {
+    // Ruling (2026-12-06): a small fully-buffered body goes upstream
+    // byte for byte as today — original Content-Length, no chunked
+    // re-framing. Red if the pump's strip applies to it.
+    let (upstream, _upstream_task, captures) = spawn_head_capture_upstream().await;
+    let rook = spawn_rook(&[upstream], "", "").await;
+    let response = send_bytes(
+        rook.addr,
+        b"POST /webhook HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/json\r\nContent-Length: 19\r\n\r\n{\"event\":\"created\"}",
+    )
+    .await;
+    assert_eq!(response.status, 200);
+    let captured = captures.lock().unwrap();
+    let (head, body) = &captured[0];
+    assert_eq!(body, b"{\"event\":\"created\"}");
+    let lower = head.to_lowercase();
+    assert!(
+        lower.contains("content-length: 19"),
+        "small buffered POST lost its Content-Length:\n{head}"
+    );
+    assert!(
+        !lower.contains("transfer-encoding"),
+        "small buffered POST was re-framed chunked:\n{head}"
+    );
+}
+
+#[tokio::test]
+async fn a_streamed_upload_goes_upstream_chunked() {
+    // Bodies above the buffer threshold (or without an exact hint)
+    // take the pump's chunked framing, so an early answer can legally
+    // end the request.
+    let (upstream, _upstream_task, captures) = spawn_head_capture_upstream().await;
+    let rook = spawn_rook(&[upstream], "", "").await;
+    let mut stream = TcpStream::connect(rook.addr).await.unwrap();
+    const BODY: usize = 128 * 1024;
+    stream
+        .write_all(
+            format!("POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: {BODY}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    stream.write_all(&vec![7u8; BODY]).await.unwrap();
+    let response = read_response(&mut stream).await;
+    assert_eq!(response.status, 200);
+    let captured = captures.lock().unwrap();
+    let (head, body) = &captured[0];
+    assert_eq!(body.len(), BODY);
+    let lower = head.to_lowercase();
+    assert!(
+        lower.contains("transfer-encoding: chunked"),
+        "streamed upload kept Content-Length:\n{head}"
+    );
+    assert!(
+        !lower.contains("content-length"),
+        "streamed upload kept Content-Length:\n{head}"
+    );
+}
+
+#[tokio::test]
+async fn an_interim_continue_does_not_arm_the_wrapper() {
+    // 100 Continue, then the full body, then 200: the interim head
+    // must not arm the wrapper, the body must arrive complete, and
+    // the final answer must reach the client.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let received = Arc::new(AtomicUsize::new(0));
+    let received_inner = received.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let received = received_inner.clone();
+            tokio::spawn(async move {
+                let (head, leftover) = read_head(&mut stream).await;
+                let raw = String::from_utf8(head).unwrap();
+                // Answer interim first, then read the body, then final.
+                let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await;
+                let body = read_request_body(&mut stream, &raw, leftover).await;
+                received.fetch_add(body.len(), Ordering::SeqCst);
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            });
+        }
+    });
+    let _upstream_task = TaskGuard(task);
+    let rook = spawn_rook(&[upstream], "", "").await;
+    let mut stream = TcpStream::connect(rook.addr).await.unwrap();
+    stream
+        .write_all(b"POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 262144\r\n\r\n")
+        .await
+        .unwrap();
+    let body = vec![9u8; 262144];
+    stream.write_all(&body).await.unwrap();
+    let response = read_response(&mut stream).await;
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"ok");
+    assert_eq!(
+        received.load(Ordering::SeqCst),
+        262144,
+        "the body did not arrive complete through the interim continue"
+    );
 }

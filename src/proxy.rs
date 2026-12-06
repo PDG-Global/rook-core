@@ -60,6 +60,28 @@ type ProxyResult = Result<Response<ResponseBody>, ProxyError>;
 /// upstream send.
 type BodyFrame = Result<Frame<Bytes>, BoxError>;
 
+/// Bodies at or under this size are buffered before they go upstream,
+/// so they keep their original Content-Length (ruling, 2026-12-06);
+/// anything larger or unhinted is pumped with chunked framing.
+const BUFFERED_BODY_LIMIT: u64 = 64 * 1024;
+
+/// Maps a downstream body read failure to the proxy's error family,
+/// the same classification the pump records: a tripped size cap is
+/// the client's 413, an idle stall its timeout, anything else a
+/// client-side failure.
+fn classify_body_error(error: &BoxError) -> ProxyError {
+    if error.is::<http_body_util::LengthLimitError>() {
+        ProxyError::BodyTooLarge
+    } else if error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+    {
+        ProxyError::Timeout
+    } else {
+        ProxyError::BadGateway
+    }
+}
+
 /// How long an HTTP/1.x client gets to finish its upload after the
 /// upstream answered early, before the response goes out anyway and the
 /// connection closes. Generous for a loopback or LAN upload, small
@@ -291,13 +313,17 @@ impl GuardedConnector {
 /// connection task lives long enough to read the response to
 /// completion (the same semantics as Go's transport closing the
 /// request body when the response arrives). Successful writes pass
-/// through untouched, so a pooled healthy connection keeps working,
-/// and read errors are untouched, so a reset landing mid-response-
-/// body still ends the downstream response as an error. Interim 1xx
-/// heads never arm the wrapper, so a 100-continue exchange keeps
-/// writing. Arming dead-ends the connection only when its socket is
-/// genuinely dead; the early answers this guards come with
-/// `Connection: close`, and hyper never pools those.
+/// through untouched; read errors pass through, so a reset landing
+/// mid-response-body still ends the downstream response as an error;
+/// and interim 1xx heads never arm the wrapper, so a 100-continue
+/// exchange keeps writing.
+///
+/// Arming is per request: when a pooled connection starts writing a
+/// new request head, the wrapper re-arms for that exchange, so a
+/// write failure on a later pooled request is never swallowed. (Head
+/// detection is a heuristic on the write buffer's own start — an
+/// upload chunk that opens with a request line would disarm early,
+/// costing only this protection for that exchange.)
 pub struct EarlyAnswerIo {
     inner: TcpStream,
     scanner: HeadScanner,
@@ -314,6 +340,31 @@ impl EarlyAnswerIo {
             writes_dead: false,
         }
     }
+}
+
+/// A new request head resets an armed wrapper for the next exchange
+/// (per-request arming, ruling 2026-12-06).
+fn reset_for_request_head(armed: bool, writes_dead: bool, buffer: &[u8]) -> bool {
+    (armed || writes_dead) && looks_like_request_head(buffer)
+}
+
+/// Does this write buffer start with an HTTP/1 request line? Pooled
+/// connections write a new request's head as the first bytes of the
+/// exchange, so this marks the next request (and the wrapper's
+/// re-arm point) on a reused connection.
+fn looks_like_request_head(buffer: &[u8]) -> bool {
+    const METHODS: [&[u8]; 9] = [
+        b"GET", b"POST", b"PUT", b"PATCH", b"DELETE", b"HEAD", b"OPTIONS", b"CONNECT", b"TRACE",
+    ];
+    let line = match buffer.iter().position(|byte| *byte == b'\n') {
+        Some(end) => &buffer[..=end.min(buffer.len() - 1)],
+        None => return false,
+    };
+    let mut parts = line.splitn(3, |byte| *byte == b' ');
+    let method = parts.next().unwrap_or(b"");
+    let target = parts.next().unwrap_or(b"");
+    let version = parts.next().unwrap_or(b"");
+    METHODS.contains(&method) && !target.is_empty() && version.starts_with(b"HTTP/1.")
 }
 
 /// Upstream-response head detection for `EarlyAnswerIo`. Accumulates
@@ -385,11 +436,11 @@ fn evaluate_head_scan(buffer: &[u8]) -> ScanVerdict {
         let code = parse_status_code(line);
         match code {
             Some(code) if (100..200).contains(&code) => {
-                // Interim head: skip its header block and look for
-                // the final head after it.
-                match find_subsequence(&buffer[line_end + 1..], b"\r\n\r\n") {
+                // Interim head: skip to the end of its header block
+                // and look for the final head after it.
+                match find_subsequence(&buffer[start..], b"\r\n\r\n") {
                     Some(blank) => {
-                        offset = line_end + 1 + blank + 4;
+                        offset = start + blank + 4;
                         continue;
                     }
                     None => return ScanVerdict::NeedMore,
@@ -459,6 +510,12 @@ impl AsyncWrite for EarlyAnswerIo {
         context: &mut Context<'_>,
         buffer: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        // A new request head on a pooled connection: re-arm for that
+        // exchange so its write failures are never swallowed.
+        if reset_for_request_head(self.scanner.armed(), self.writes_dead, buffer) {
+            self.scanner = HeadScanner::new();
+            self.writes_dead = false;
+        }
         if self.writes_dead {
             return Poll::Ready(Ok(buffer.len()));
         }
@@ -1131,12 +1188,34 @@ impl AppState {
         } else {
             None
         };
-        // A request with a body goes through the pump so an early
-        // upstream answer cannot tear the downstream stream down with
-        // it; a bodyless request has nothing to protect and takes the
-        // direct path.
+        // A small body that arrives fully buffered keeps its original
+        // Content-Length byte for byte (ruling, 2026-12-06): only
+        // streamed uploads take the pump's chunked re-framing, so a
+        // webhook or small JSON POST reaches the upstream exactly as
+        // before, and an oversized body still trips the upstream's
+        // limit before anything is read. The body is collected up
+        // front, bounded by its exact hint; once buffered it completes
+        // the upstream request at once, so an early answer cannot
+        // abort a half-written known-length body either.
         let (request, pump) = if request.body().is_end_stream() {
             (request, None)
+        } else if let Some(length) = request
+            .body()
+            .size_hint()
+            .exact()
+            .filter(|length| *length <= BUFFERED_BODY_LIMIT)
+        {
+            let (parts, body) = request.into_parts();
+            let collected = match body.collect().await {
+                Ok(collected) => collected,
+                Err(error) => {
+                    return Err(classify_body_error(&error));
+                }
+            };
+            let bytes = collected.to_bytes();
+            debug_assert_eq!(bytes.len() as u64, length);
+            let body: RequestBody = Box::pin(Full::new(bytes).map_err(|never| match never {}));
+            (Request::from_parts(parts, body), None)
         } else {
             let (mut parts, body) = request.into_parts();
             // The pumped body carries no exact hint, so hyper frames
@@ -2168,5 +2247,63 @@ mod retry_seed_tests {
     fn a_body_or_unknown_length_is_never_retryable() {
         assert!(!retryable_seed(&http::Method::GET, Some(5)));
         assert!(!retryable_seed(&http::Method::GET, None));
+    }
+}
+
+#[cfg(test)]
+mod early_answer_tests {
+    use super::*;
+
+    #[test]
+    fn head_scan_arms_on_a_final_status_line() {
+        assert!(matches!(
+            evaluate_head_scan(b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n"),
+            ScanVerdict::Armed
+        ));
+    }
+
+    #[test]
+    fn head_scan_skips_interim_1xx_heads() {
+        let bytes = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n";
+        assert!(matches!(evaluate_head_scan(bytes), ScanVerdict::Armed));
+        // Without the skip, arming would happen at the 100: the
+        // scanner must not see a final head before it.
+        let interim = b"HTTP/1.1 100 Continue\r\n\r\n";
+        assert!(matches!(evaluate_head_scan(interim), ScanVerdict::NeedMore));
+    }
+
+    #[test]
+    fn head_scan_ignores_non_status_lines() {
+        assert!(matches!(
+            evaluate_head_scan(b"garbage HTTP/1.1-not-a-status\r\nmore bytes"),
+            ScanVerdict::NeedMore
+        ));
+    }
+
+    #[test]
+    fn request_head_detection() {
+        assert!(looks_like_request_head(
+            b"POST /upload HTTP/1.1\r\nHost: x\r\n\r\n"
+        ));
+        assert!(looks_like_request_head(b"GET /x HTTP/1.1\r\n"));
+        assert!(!looks_like_request_head(b"HTTP/1.1 200 OK\r\n"));
+        assert!(!looks_like_request_head(b"\x00\x01binary upload bytes"));
+        assert!(!looks_like_request_head(b"POST no version\r\n"));
+    }
+
+    #[test]
+    fn reset_requires_armed_and_a_request_head() {
+        assert!(reset_for_request_head(true, false, b"GET /x HTTP/1.1\r\n"));
+        assert!(reset_for_request_head(
+            false,
+            true,
+            b"POST /x HTTP/1.1\r\n\r\n"
+        ));
+        assert!(!reset_for_request_head(
+            false,
+            false,
+            b"GET /x HTTP/1.1\r\n"
+        ));
+        assert!(!reset_for_request_head(true, false, b"upload body bytes"));
     }
 }
