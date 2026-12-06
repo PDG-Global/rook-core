@@ -318,6 +318,11 @@ impl GuardedConnector {
 /// and interim 1xx heads never arm the wrapper, so a 100-continue
 /// exchange keeps writing.
 ///
+/// This wrapper deliberately does not implement vectored writes:
+/// hyper's flattening puts each exchange's head at the start of one
+/// write buffer, which the re-arm heuristic relies on. Adding
+/// `poll_write_vectored` would break that coupling.
+///
 /// Arming is per request: when a pooled connection starts writing a
 /// new request head, the wrapper re-arms for that exchange, so a
 /// write failure on a later pooled request is never swallowed. Head
@@ -439,12 +444,10 @@ impl HeadScanner {
         };
         buffer.extend_from_slice(bytes);
         match evaluate_head_scan(buffer) {
-            ScanVerdict::Armed => {
-                *self = Self::Armed;
-                info!(
-                    "upstream answered while the request body was in flight; finishing the response with writes suppressed"
-                );
-            }
+            // Arming alone is not noteworthy: it happens on every
+            // upstream response. What matters (and is logged, once,
+            // in `poll_write`) is a write failure being swallowed.
+            ScanVerdict::Armed => *self = Self::Armed,
             ScanVerdict::Done => *self = Self::Done,
             ScanVerdict::NeedMore => {}
         }
@@ -534,7 +537,12 @@ impl AsyncRead for EarlyAnswerIo {
     ) -> Poll<std::io::Result<()>> {
         let before = buffer.remaining();
         let poll = Pin::new(&mut self.inner).poll_read(context, buffer);
-        if let Poll::Ready(Ok(())) = &poll {
+        // Copy reads into the scan buffer only while scanning; once
+        // the head is found (or missed) the connection must not pay
+        // for it on every read for the rest of its life.
+        if matches!(self.scanner, HeadScanner::Scanning(_))
+            && let Poll::Ready(Ok(())) = &poll
+        {
             let filled = before - buffer.remaining();
             if filled > 0 {
                 let start = buffer.filled().len() - filled;
@@ -570,6 +578,9 @@ impl AsyncWrite for EarlyAnswerIo {
             // matters. Report success so hyper's connection task
             // never sees the dead socket.
             self.writes_dead = true;
+            info!(
+                "upstream answered early and closed without draining the request; swallowing the failed write so the response completes"
+            );
             return Poll::Ready(Ok(buffer.len()));
         }
         poll
@@ -1268,6 +1279,16 @@ impl AppState {
             // with it. Strip it: the request goes out chunked, which
             // may legally end at the early answer.
             parts.headers.remove(CONTENT_LENGTH);
+            // Say the chunked framing explicitly: for GET/HEAD/CONNECT
+            // hyper otherwise picks a zero-length encoder for a body
+            // with no exact size hint and silently drops it
+            // (`proto/h1/role.rs`). An explicit Transfer-Encoding wins
+            // over the method table whatever the method, so a streamed
+            // GET keeps its body.
+            parts.headers.insert(
+                http::header::TRANSFER_ENCODING,
+                HeaderValue::from_static("chunked"),
+            );
             // Bounded: backpressure paces the downstream read at the
             // upstream's write rate, as the direct hand-off did.
             let (frames, receiver) = mpsc::channel(8);

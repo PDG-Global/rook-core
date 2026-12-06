@@ -4330,6 +4330,36 @@ async fn a_streamed_upload_goes_upstream_chunked() {
 }
 
 #[tokio::test]
+async fn a_streamed_get_keeps_its_body_chunked() {
+    // hyper encodes a body with no exact size hint as zero-length for
+    // GET/HEAD/CONNECT (`proto/h1/role.rs`), so without an explicit
+    // Transfer-Encoding a large GET body (Elasticsearch-style) would
+    // be silently dropped on the streamed path.
+    let (upstream, _upstream_task, captures) = spawn_head_capture_upstream().await;
+    let rook = spawn_rook(&[upstream], "", "").await;
+    let mut stream = TcpStream::connect(rook.addr).await.unwrap();
+    const BODY: usize = 128 * 1024;
+    stream
+        .write_all(
+            format!("GET /search HTTP/1.1\r\nHost: example.com\r\nContent-Length: {BODY}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    stream.write_all(&vec![7u8; BODY]).await.unwrap();
+    let response = read_response(&mut stream).await;
+    assert_eq!(200, response.status);
+    let captured = captures.lock().unwrap();
+    let (head, body) = &captured[0];
+    assert_eq!(body.len(), BODY);
+    let lower = head.to_lowercase();
+    assert!(
+        lower.contains("transfer-encoding: chunked"),
+        "streamed GET lost its chunked framing:\n{head}"
+    );
+}
+
+#[tokio::test]
 async fn an_interim_continue_does_not_arm_the_wrapper() {
     // 100 Continue, then the full body, then 200: the interim head
     // must not arm the wrapper, the body must arrive complete, and
