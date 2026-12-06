@@ -4,9 +4,10 @@ use std::{
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -20,7 +21,7 @@ use http::{
     },
 };
 use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
-use hyper::body::{Body, Incoming};
+use hyper::body::{Body, Frame, Incoming};
 use hyper_util::{
     client::legacy::{Client, Error as ClientError, connect::HttpConnector},
     rt::{TokioExecutor, TokioIo, TokioTimer},
@@ -30,10 +31,11 @@ use sha1::{Digest, Sha1};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
-    sync::{Notify, broadcast},
+    sync::{Notify, broadcast, mpsc},
+    task::JoinHandle,
     time::timeout,
 };
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     acme::ChallengeStore,
@@ -53,6 +55,218 @@ type RequestBody = Pin<Box<dyn Body<Data = Bytes, Error = BoxError> + Send + 'st
 pub type ResponseBody = BoxBody<Bytes, BoxError>;
 type ProxyClient = Client<GuardedConnector, RequestBody>;
 type ProxyResult = Result<Response<ResponseBody>, ProxyError>;
+
+/// One request-body frame on its way from the pump task to hyper's
+/// upstream send.
+type BodyFrame = Result<Frame<Bytes>, BoxError>;
+
+/// Bodies at or under this size are buffered before they go upstream,
+/// so they keep their original Content-Length (ruling, 2026-12-06);
+/// anything larger or unhinted is pumped with chunked framing.
+const BUFFERED_BODY_LIMIT: u64 = 64 * 1024;
+
+/// Maps a downstream body read failure to the proxy's error family,
+/// the same classification the pump records: a tripped size cap is
+/// the client's 413, an idle stall its timeout, anything else a
+/// client-side failure.
+fn classify_body_error(error: &BoxError) -> ProxyError {
+    if error.is::<http_body_util::LengthLimitError>() {
+        ProxyError::BodyTooLarge
+    } else if error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+    {
+        ProxyError::Timeout
+    } else {
+        ProxyError::BadGateway
+    }
+}
+
+/// How long an HTTP/1.x client gets to finish its upload after the
+/// upstream answered early, before the response goes out anyway and the
+/// connection closes. Generous for a loopback or LAN upload, small
+/// enough that a rejected long-distance upload is barely delayed.
+const EARLY_RESPONSE_DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// Why the downstream request body ended, as seen by the pump. Recorded
+/// so an upstream that died first cannot rewrite the cause: a body that
+/// tripped the size cap is the client's 413 however the upstream
+/// connection behaved afterwards.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PumpedBodyEnd {
+    /// `Limited` tripped the per-site size cap.
+    LengthLimit,
+    /// The body idle timeout fired inside the wrapper.
+    IdleTimeout,
+    /// Any other body error (client vanished, h2 stream reset, …).
+    Failed,
+}
+
+/// The pump's terminal record, shared with the request path.
+#[derive(Default)]
+struct BodyPumpState {
+    end: Mutex<Option<PumpedBodyEnd>>,
+}
+
+impl BodyPumpState {
+    fn record(&self, error: &BoxError) -> PumpedBodyEnd {
+        let end = if error.is::<http_body_util::LengthLimitError>() {
+            PumpedBodyEnd::LengthLimit
+        } else if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+        {
+            PumpedBodyEnd::IdleTimeout
+        } else {
+            PumpedBodyEnd::Failed
+        };
+        *self.end.lock().expect("body pump state poisoned") = Some(end);
+        end
+    }
+
+    fn end(&self) -> Option<PumpedBodyEnd> {
+        *self.end.lock().expect("body pump state poisoned")
+    }
+}
+
+/// The upstream-facing half of the pump: yields the frames the pump
+/// forwards. The size hint is deliberately NOT preserved (2026-12-06,
+/// staging): an exact hint would make hyper frame the request with
+/// Content-Length, and an early answer then leaves hyper with an
+/// incomplete known-length request it cannot end legally — its h1
+/// client aborted the body write (BodyWriteAborted) and errored the
+/// response body channel even though the answer's bytes were already
+/// in its read buffer. With no hint and no Content-Length header the
+/// request goes out chunked, and when the answer arrives the pump
+/// closes the frame channel: a legal early terminator that completes
+/// the request in hyper's eyes, so the response body decodes to the
+/// end.
+struct PumpedBody {
+    frames: mpsc::Receiver<BodyFrame>,
+}
+
+impl Body for PumpedBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        // The pump closes the channel when the upstream answers:
+        // poll_recv then yields None, ending the chunked stream with
+        // a legal early terminator. The client uploads until the
+        // answer, which is the point of an early answer.
+        self.frames.poll_recv(context)
+    }
+
+    /// Never self-reports ended and never reports an exact length:
+    /// ending is done by `poll_frame` returning None once the pump
+    /// closes the channel.
+    fn is_end_stream(&self) -> bool {
+        false
+    }
+}
+
+/// Shared control for the pump: fired the moment the upstream
+/// exchange resolves, so the pump closes the frame channel and the
+/// upstream request ends with a legal early terminator.
+#[derive(Default)]
+struct PumpControl {
+    notify: Notify,
+}
+
+impl PumpControl {
+    fn answer(&self) {
+        // notify_one stores a permit, so the pump sees the answer
+        // even if it has not polled yet.
+        self.notify.notify_one();
+    }
+}
+
+/// Pumps the downstream request body toward the upstream, keeping the
+/// two sides' fates apart (found behind a CDN, 2026-12-06): when the
+/// upstream answers early and closes without draining the body, hyper's
+/// connection task tears its body channel down, and that error used to
+/// propagate into the downstream stream — h2 clients got RST_STREAM
+/// INTERNAL_ERROR instead of a status, h1 clients a TCP reset. With the
+/// pump, Rook owns the downstream body: an upstream that stops reading
+/// just flips the pump into draining (the h2 flow-control window keeps
+/// moving, the client finishes its upload), the service returns the
+/// upstream's response or a clean 502, and the downstream stream ends
+/// after the status, not instead of it.
+async fn pump_request_body(
+    mut body: RequestBody,
+    frames: mpsc::Sender<BodyFrame>,
+    state: Arc<BodyPumpState>,
+    control: Arc<PumpControl>,
+) {
+    let mut frames = Some(frames);
+    loop {
+        tokio::select! {
+            frame = body.frame() => {
+                match frame {
+                    Some(Ok(frame)) => {
+                        if let Some(sender) = &frames
+                            && sender.send(Ok(frame)).await.is_err()
+                        {
+                            // The upstream is done with the body — an
+                            // early response, or the connection died.
+                            // Keep reading so the client can finish
+                            // (or trip its own cap), but forward
+                            // nothing more.
+                            frames = None;
+                        }
+                        // No sender: drain only, so the client can
+                        // finish its upload.
+                    }
+                    Some(Err(error)) => {
+                        let end = state.record(&error);
+                        if let Some(sender) = frames.take() {
+                            // Hyper still listens: hand the error over
+                            // so the exchange fails with its real
+                            // cause.
+                            let _ = sender.send(Err(error)).await;
+                        }
+                        debug!(?end, "request body ended with an error");
+                        return;
+                    }
+                    None => return,
+                }
+            }
+            _ = control.notify.notified() => {
+                // The upstream answered (the only sender of this
+                // notification): close the frame channel so hyper
+                // ends the chunked request with a legal early
+                // terminator. Keep draining the client's body under
+                // the size cap and idle timeout.
+                if frames.take().is_some() {
+                    info!("upstream answered before the request body finished; ending the upstream body and draining the rest");
+                }
+            }
+        }
+    }
+}
+
+/// Aborts the pump task when the request path drops it: no handle
+/// left dangling once the exchange is settled.
+struct PumpGuard(Option<JoinHandle<()>>);
+
+impl PumpGuard {
+    fn abort(mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for PumpGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
 
 /// An HTTP connector that refuses to dial the metrics listener.
 ///
@@ -87,8 +301,330 @@ impl GuardedConnector {
     }
 }
 
+/// IO wrapper for upstream connections, so an early answer survives
+/// its own reset (staging, 2026-12-06): an upstream that answers a
+/// request whose body is still streaming and closes without draining
+/// it sends a RST that poisons hyper's client connection — the next
+/// write fails and hyper discards the response it has not read yet
+/// (the head resolved, the chunked body was lost). The read side
+/// watches the response stream; once a final (non-1xx) status line is
+/// seen, a failed write is reported as success into the void — the
+/// socket is dead, the request no longer matters, and hyper's
+/// connection task lives long enough to read the response to
+/// completion (the same semantics as Go's transport closing the
+/// request body when the response arrives). Successful writes pass
+/// through untouched; read errors pass through, so a reset landing
+/// mid-response-body still ends the downstream response as an error;
+/// and interim 1xx heads never arm the wrapper, so a 100-continue
+/// exchange keeps writing.
+///
+/// This wrapper deliberately does not implement vectored writes:
+/// hyper's flattening puts each exchange's head at the start of one
+/// write buffer, which the re-arm heuristic relies on. Adding
+/// `poll_write_vectored` would break that coupling.
+///
+/// Arming is per request: when a pooled connection starts writing a
+/// new request head, the wrapper re-arms for that exchange, so a
+/// write failure on a later pooled request is never swallowed. Head
+/// detection is a heuristic on the write buffer's own start, checked
+/// on any write; both failure directions were considered and each
+/// fails safe (review, 2026-12-06): a false reset — an upload chunk
+/// that opens with a full request line — only loses this protection
+/// for that exchange, and a missed reset lets swallowing carry into a
+/// pooled request whose connection is already dead, so the read fails
+/// and the request errors or retries rather than reaching a live
+/// upstream half-sent.
+pub struct EarlyAnswerIo {
+    inner: TcpStream,
+    scanner: HeadScanner,
+    /// The socket has failed a write after arming: all later writes
+    /// report success without touching it again.
+    writes_dead: bool,
+}
+
+impl EarlyAnswerIo {
+    fn new(inner: TcpStream) -> Self {
+        Self {
+            inner,
+            scanner: HeadScanner::new(),
+            writes_dead: false,
+        }
+    }
+}
+
+/// A new request head resets an armed wrapper for the next exchange
+/// (per-request arming, ruling 2026-12-06).
+fn reset_for_request_head(armed: bool, writes_dead: bool, buffer: &[u8]) -> bool {
+    (armed || writes_dead) && looks_like_request_head(buffer)
+}
+
+/// Does this write buffer start with an HTTP/1 request line? Pooled
+/// connections write a new request's head as the first bytes of the
+/// exchange, so this marks the next request (and the wrapper's
+/// re-arm point) on a reused connection. The method is any RFC 9110
+/// token; the target may be origin-, absolute-, authority- or
+/// asterisk-form.
+fn looks_like_request_head(buffer: &[u8]) -> bool {
+    let line = match buffer.iter().position(|byte| *byte == b'\n') {
+        Some(end) => &buffer[..end],
+        None => return false,
+    };
+    let mut parts = line.splitn(3, |byte| *byte == b' ');
+    let method = parts.next().unwrap_or(b"");
+    let target = parts.next().unwrap_or(b"");
+    let version = parts.next().unwrap_or(b"");
+    is_request_token(method) && is_request_target(target) && version.starts_with(b"HTTP/1.")
+}
+
+/// RFC 9110 `token`: one or more `tchar` characters.
+fn is_request_token(bytes: &[u8]) -> bool {
+    fn is_tchar(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+    }
+    !bytes.is_empty() && bytes.iter().all(|byte| is_tchar(*byte))
+}
+
+/// Any of the four RFC 9112 request-target forms: origin (`/path`),
+/// absolute (`scheme://…`), authority (`host:port`), asterisk (`*`).
+fn is_request_target(bytes: &[u8]) -> bool {
+    if bytes.is_empty()
+        || bytes
+            .iter()
+            .any(|byte| matches!(byte, b' ' | b'\r' | b'\n'))
+    {
+        return false;
+    }
+    bytes == b"*" || bytes[0] == b'/' || bytes.contains(&b':')
+}
+
+/// Upstream-response head detection for `EarlyAnswerIo`. Accumulates
+/// the start of the connection's read stream and looks for HTTP status
+/// lines, skipping interim 1xx heads, until a final status line is
+/// seen. Gives up past a bound so an unusual stream never costs
+/// unbounded memory.
+enum HeadScanner {
+    Scanning(Vec<u8>),
+    Armed,
+    Done,
+}
+
+/// Bound on the head-scanner's accumulation.
+const HEAD_SCAN_CAP: usize = 16 * 1024;
+
+impl HeadScanner {
+    fn new() -> Self {
+        Self::Scanning(Vec::new())
+    }
+
+    fn armed(&self) -> bool {
+        matches!(self, Self::Armed)
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        let buffer = match self {
+            Self::Scanning(buffer) => buffer,
+            _ => return,
+        };
+        buffer.extend_from_slice(bytes);
+        match evaluate_head_scan(buffer) {
+            // Arming alone is not noteworthy: it happens on every
+            // upstream response. What matters (and is logged, once,
+            // in `poll_write`) is a write failure being swallowed.
+            ScanVerdict::Armed => *self = Self::Armed,
+            ScanVerdict::Done => *self = Self::Done,
+            ScanVerdict::NeedMore => {}
+        }
+    }
+}
+
+enum ScanVerdict {
+    Armed,
+    Done,
+    NeedMore,
+}
+
+fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Scans accumulated response bytes for a final status line,
+/// skipping interim 1xx heads. `NeedMore` means the bytes so far
+/// contain a candidate head that is not complete yet.
+fn evaluate_head_scan(buffer: &[u8]) -> ScanVerdict {
+    let mut offset = 0;
+    while let Some(relative) = find_subsequence(&buffer[offset..], b"HTTP/1.") {
+        let start = offset + relative;
+        let line_end = match buffer[start..].iter().position(|byte| *byte == b'\n') {
+            Some(position) => start + position,
+            None => return ScanVerdict::NeedMore,
+        };
+        let line = &buffer[start..=line_end];
+        let code = parse_status_code(line);
+        match code {
+            Some(code) if (100..200).contains(&code) => {
+                // Interim head: skip to the end of its header block
+                // and look for the final head after it.
+                match find_subsequence(&buffer[start..], b"\r\n\r\n") {
+                    Some(blank) => {
+                        offset = start + blank + 4;
+                        continue;
+                    }
+                    None => return ScanVerdict::NeedMore,
+                }
+            }
+            Some(_) => return ScanVerdict::Armed,
+            None => {
+                // Not a status line after all (a body can contain
+                // these bytes); keep looking from the next byte.
+                offset = start + 1;
+            }
+        }
+    }
+    if buffer.len() >= HEAD_SCAN_CAP {
+        ScanVerdict::Done
+    } else {
+        ScanVerdict::NeedMore
+    }
+}
+
+/// Parses `HTTP/1.x CODE ...` from a status line. Returns None unless
+/// the line is exactly the status-line shape.
+fn parse_status_code(line: &[u8]) -> Option<u16> {
+    // "HTTP/1." = 7 bytes, then the version digit, a space, three
+    // status digits.
+    if line.len() < 12 {
+        return None;
+    }
+    let prefix = &line[..9];
+    if !prefix.starts_with(b"HTTP/1.") || !prefix[7].is_ascii_digit() || prefix[8] != b' ' {
+        return None;
+    }
+    let digits = &line[9..12];
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(
+        (digits[0] - b'0') as u16 * 100
+            + (digits[1] - b'0') as u16 * 10
+            + (digits[2] - b'0') as u16,
+    )
+}
+
+impl AsyncRead for EarlyAnswerIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buffer.remaining();
+        let poll = Pin::new(&mut self.inner).poll_read(context, buffer);
+        // Copy reads into the scan buffer only while scanning; once
+        // the head is found (or missed) the connection must not pay
+        // for it on every read for the rest of its life.
+        if matches!(self.scanner, HeadScanner::Scanning(_))
+            && let Poll::Ready(Ok(())) = &poll
+        {
+            let filled = before - buffer.remaining();
+            if filled > 0 {
+                let start = buffer.filled().len() - filled;
+                let new_bytes = buffer.filled()[start..].to_vec();
+                self.scanner.feed(&new_bytes);
+            }
+        }
+        poll
+    }
+}
+
+impl AsyncWrite for EarlyAnswerIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        // A new request head on a pooled connection: re-arm for that
+        // exchange so its write failures are never swallowed.
+        if reset_for_request_head(self.scanner.armed(), self.writes_dead, buffer) {
+            self.scanner = HeadScanner::new();
+            self.writes_dead = false;
+        }
+        if self.writes_dead {
+            return Poll::Ready(Ok(buffer.len()));
+        }
+        let poll = Pin::new(&mut self.inner).poll_write(context, buffer);
+        if let Poll::Ready(Err(error)) = &poll
+            && self.scanner.armed()
+            && swallowable_write_error(error)
+        {
+            // The response has started, so the request no longer
+            // matters. Report success so hyper's connection task
+            // never sees the dead socket.
+            self.writes_dead = true;
+            info!(
+                "upstream answered early and closed without draining the request; swallowing the failed write so the response completes"
+            );
+            return Poll::Ready(Ok(buffer.len()));
+        }
+        poll
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.writes_dead || self.scanner.armed() {
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.writes_dead || self.scanner.armed() {
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_shutdown(context)
+    }
+}
+
+/// Write-side socket errors that mean the peer is gone: the response
+/// is already on the wire, so reporting success costs nothing.
+fn swallowable_write_error(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        error.kind(),
+        BrokenPipe | ConnectionReset | ConnectionAborted | NotConnected
+    )
+}
+
+impl hyper_util::client::legacy::connect::Connection for EarlyAnswerIo {
+    fn connected(&self) -> hyper_util::client::legacy::connect::Connected {
+        self.inner.connected()
+    }
+}
+
 impl tower_service::Service<Uri> for GuardedConnector {
-    type Response = TokioIo<TcpStream>;
+    type Response = TokioIo<EarlyAnswerIo>;
     type Error = BoxError;
     type Future =
         Pin<Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>>;
@@ -115,7 +651,7 @@ impl tower_service::Service<Uri> for GuardedConnector {
             if Self::is_blocked(blocked, peer) {
                 return Err(Self::refused().into());
             }
-            Ok(stream)
+            Ok(TokioIo::new(EarlyAnswerIo::new(stream.into_inner())))
         })
     }
 }
@@ -207,6 +743,16 @@ struct Route {
 struct UpstreamPermits {
     _global: UpstreamPermit,
     _client: ClientUpstreamPermit,
+}
+
+struct ProxyHttp {
+    request: Request<RequestBody>,
+    downstream_http1: bool,
+    permits: UpstreamPermits,
+    activity: Option<ActivityGuard>,
+    upload_tracker: UploadTracker,
+    upstream_wait: Option<UpstreamWaitGuard>,
+    preserve_upstream: Arc<[http::HeaderName]>,
 }
 
 struct WebSocketUpgrade {
@@ -594,6 +1140,13 @@ impl AppState {
         let connection_lease = upgrade
             .then(|| request.extensions().get::<ConnectionLease>().cloned())
             .flatten();
+        // The downstream protocol, before prepare_request rewrites the
+        // version for the upstream: HTTP/1.x has no stream reset, so an
+        // early upstream answer ends a large upload differently than h2.
+        let downstream_http1 = matches!(
+            request.version(),
+            http::Version::HTTP_10 | http::Version::HTTP_11
+        );
         let (request, upload_tracker) = prepare_request(
             request,
             RequestPreparation {
@@ -625,14 +1178,15 @@ impl AppState {
             })
             .await
         } else {
-            self.proxy_http(
+            self.proxy_http(ProxyHttp {
                 request,
+                downstream_http1,
                 permits,
                 activity,
                 upload_tracker,
                 upstream_wait,
                 preserve_upstream,
-            )
+            })
             .await
         }
     }
@@ -659,15 +1213,16 @@ impl AppState {
         Err(ProxyError::UpstreamUnavailable)
     }
 
-    async fn proxy_http(
-        &self,
-        request: Request<RequestBody>,
-        permits: UpstreamPermits,
-        activity: Option<ActivityGuard>,
-        upload_tracker: UploadTracker,
-        upstream_wait: Option<UpstreamWaitGuard>,
-        preserve_upstream: Arc<[http::HeaderName]>,
-    ) -> ProxyResult {
+    async fn proxy_http(&self, input: ProxyHttp) -> ProxyResult {
+        let ProxyHttp {
+            request,
+            downstream_http1,
+            permits,
+            activity,
+            upload_tracker,
+            upstream_wait,
+            preserve_upstream,
+        } = input;
         let _upstream_wait = upstream_wait;
         let started = std::time::Instant::now();
         // Retry seed, captured before the request is consumed: a pooled
@@ -686,6 +1241,71 @@ impl AppState {
         } else {
             None
         };
+        // A small body that arrives fully buffered keeps its original
+        // Content-Length byte for byte (ruling, 2026-12-06): only
+        // streamed uploads take the pump's chunked re-framing, so a
+        // webhook or small JSON POST reaches the upstream exactly as
+        // before, and an oversized body still trips the upstream's
+        // limit before anything is read. The body is collected up
+        // front, bounded by its exact hint; once buffered it completes
+        // the upstream request at once, so an early answer cannot
+        // abort a half-written known-length body either.
+        let (request, pump) = if request.body().is_end_stream() {
+            (request, None)
+        } else if let Some(length) = request
+            .body()
+            .size_hint()
+            .exact()
+            .filter(|length| *length <= BUFFERED_BODY_LIMIT)
+        {
+            let (parts, body) = request.into_parts();
+            let collected = match body.collect().await {
+                Ok(collected) => collected,
+                Err(error) => {
+                    return Err(classify_body_error(&error));
+                }
+            };
+            let bytes = collected.to_bytes();
+            debug_assert_eq!(bytes.len() as u64, length);
+            let body: RequestBody = Box::pin(Full::new(bytes).map_err(|never| match never {}));
+            (Request::from_parts(parts, body), None)
+        } else {
+            let (mut parts, body) = request.into_parts();
+            // The pumped body carries no exact hint, so hyper frames
+            // the upstream request chunked — but a forwarded
+            // Content-Length header overrides that and makes hyper
+            // count outstanding bytes; ending early then aborts the
+            // write (hyper's BodyWriteAborted) and the response dies
+            // with it. Strip it: the request goes out chunked, which
+            // may legally end at the early answer.
+            parts.headers.remove(CONTENT_LENGTH);
+            // Say the chunked framing explicitly: for GET/HEAD/CONNECT
+            // hyper otherwise picks a zero-length encoder for a body
+            // with no exact size hint and silently drops it
+            // (`proto/h1/role.rs`). An explicit Transfer-Encoding wins
+            // over the method table whatever the method, so a streamed
+            // GET keeps its body.
+            parts.headers.insert(
+                http::header::TRANSFER_ENCODING,
+                HeaderValue::from_static("chunked"),
+            );
+            // Bounded: backpressure paces the downstream read at the
+            // upstream's write rate, as the direct hand-off did.
+            let (frames, receiver) = mpsc::channel(8);
+            let state = Arc::new(BodyPumpState::default());
+            let control = Arc::new(PumpControl::default());
+            let task = PumpGuard(Some(tokio::spawn(pump_request_body(
+                body,
+                frames,
+                state.clone(),
+                control.clone(),
+            ))));
+            let body: RequestBody = Box::pin(PumpedBody { frames: receiver });
+            (
+                Request::from_parts(parts, body),
+                Some((task, state, control)),
+            )
+        };
         let response = with_upload_timeout(
             &upload_tracker,
             self.config.server.request_timeout,
@@ -693,6 +1313,68 @@ impl AppState {
             self.client.request(request),
         )
         .await;
+        // The upstream has answered (or the exchange failed): the
+        // pumped body's channel closes now, a legal early terminator
+        // for the chunked framing, so hyper's connection sees a
+        // complete request and reads the response to the end. Fired
+        // before the result is inspected.
+        if let Some((_, _, control)) = pump.as_ref() {
+            control.answer();
+        }
+        // The response is settled one way or the other. How the pump
+        // ends depends on the downstream protocol (found behind a
+        // staging 2026-12-06):
+        // - h2: abort the body now; the response goes out while the
+        //   upload is still streaming and the h2 crate ends the stream
+        //   with RST_STREAM(NO_ERROR) per RFC 9113 §8.1 — the client
+        //   stops uploading early, which is the point of the early
+        //   answer.
+        // - h1: there is no stream reset. Writing the response while
+        //   bytes are still arriving ends in a close with unread data
+        //   — a TCP reset that can race the response off the wire. Give
+        //   the client a grace to finish its upload (loopback uploads
+        //   land well inside it; a long-distance relay burns the grace
+        //   and still gets its status before the close). A body that
+        //   drains in time also leaves the connection reusable.
+        let pump_end = match pump {
+            Some((mut guard, state, _control)) => {
+                // Only an end recorded while the upstream was still in
+                // play may rewrite the upstream's answer. Anything the
+                // drain sees after the settle — a client stalling into
+                // its idle timeout once the race is lost, say — is
+                // noise: the 502 was already earned.
+                let end = state.end();
+                if downstream_http1 {
+                    // The pump drains through the grace; a size cap
+                    // tripped during it is still the client's own
+                    // answer (deliberate), so read the state once more
+                    // afterwards.
+                    let task = guard.0.as_mut().expect("pump guard empty");
+                    let _ = timeout(EARLY_RESPONSE_DRAIN_GRACE, &mut *task).await;
+                    let end_post = match state.end() {
+                        e @ Some(PumpedBodyEnd::LengthLimit) => e,
+                        _ => None,
+                    };
+                    guard.abort();
+                    end.or(end_post)
+                } else {
+                    guard.abort();
+                    end
+                }
+            }
+            None => None,
+        };
+        let response = match response {
+            Ok(Err(error)) => match pump_end {
+                // The body told us why it ended; an upstream that died
+                // first must not rewrite a 413 or a client-side timeout
+                // into a 502.
+                Some(PumpedBodyEnd::LengthLimit) => Err(ProxyError::BodyTooLarge),
+                Some(PumpedBodyEnd::IdleTimeout) => Err(ProxyError::Timeout),
+                _ => Ok(Err(error)),
+            },
+            other => other,
+        };
         let response = match response {
             // Inner Err: the client call itself failed. Outer Err is the
             // upload timeout, which is never retried (Harry: the
@@ -1372,10 +2054,28 @@ fn upstream_request_error(error: impl std::error::Error) -> ProxyError {
         if error.is::<http_body_util::LengthLimitError>() {
             return ProxyError::BodyTooLarge;
         }
-        if let Some(error) = error.downcast_ref::<std::io::Error>()
-            && error.kind() == std::io::ErrorKind::TimedOut
-        {
-            return ProxyError::Timeout;
+        if let Some(error) = error.downcast_ref::<std::io::Error>() {
+            if error.kind() == std::io::ErrorKind::TimedOut {
+                return ProxyError::Timeout;
+            }
+            // The early-answer race: the upstream responded and closed
+            // while the body was still streaming, and the close (RST on
+            // unread data) won against its own response on the wire. The
+            // client gets a 502 — the same answer Caddy gives here —
+            // and this is the one post-accept failure an operator needs
+            // at info, because it means the upstream never saw the whole
+            // request (found behind a CDN, 2026-12-06).
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            ) {
+                info!(
+                    error = %error,
+                    "upstream closed while the request body was in flight"
+                );
+            }
         }
         source = error.source();
     }
@@ -1610,5 +2310,74 @@ mod retry_seed_tests {
     fn a_body_or_unknown_length_is_never_retryable() {
         assert!(!retryable_seed(&http::Method::GET, Some(5)));
         assert!(!retryable_seed(&http::Method::GET, None));
+    }
+}
+
+#[cfg(test)]
+mod early_answer_tests {
+    use super::*;
+
+    #[test]
+    fn head_scan_arms_on_a_final_status_line() {
+        assert!(matches!(
+            evaluate_head_scan(b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n"),
+            ScanVerdict::Armed
+        ));
+    }
+
+    #[test]
+    fn head_scan_skips_interim_1xx_heads() {
+        let bytes = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n";
+        assert!(matches!(evaluate_head_scan(bytes), ScanVerdict::Armed));
+        // Without the skip, arming would happen at the 100: the
+        // scanner must not see a final head before it.
+        let interim = b"HTTP/1.1 100 Continue\r\n\r\n";
+        assert!(matches!(evaluate_head_scan(interim), ScanVerdict::NeedMore));
+    }
+
+    #[test]
+    fn head_scan_ignores_non_status_lines() {
+        assert!(matches!(
+            evaluate_head_scan(b"garbage HTTP/1.1-not-a-status\r\nmore bytes"),
+            ScanVerdict::NeedMore
+        ));
+    }
+
+    #[test]
+    fn request_head_detection() {
+        assert!(looks_like_request_head(
+            b"POST /upload HTTP/1.1\r\nHost: x\r\n\r\n"
+        ));
+        assert!(looks_like_request_head(b"GET /x HTTP/1.1\r\n"));
+        // RFC 9110 token method, and the four target forms.
+        assert!(looks_like_request_head(b"M-SEARCH /x HTTP/1.1\r\n"));
+        assert!(looks_like_request_head(b"OPTIONS * HTTP/1.1\r\n"));
+        assert!(looks_like_request_head(
+            b"GET http://example.com/x HTTP/1.1\r\n"
+        ));
+        assert!(looks_like_request_head(
+            b"CONNECT example.com:443 HTTP/1.1\r\n"
+        ));
+        assert!(!looks_like_request_head(b"HTTP/1.1 200 OK\r\n"));
+        assert!(!looks_like_request_head(b"\x00\x01binary upload bytes"));
+        assert!(!looks_like_request_head(b"POST no version\r\n"));
+        // A target form outside the four is not a request head.
+        assert!(!looks_like_request_head(b"GET plainword HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn reset_requires_armed_and_a_request_head() {
+        assert!(reset_for_request_head(true, false, b"GET /x HTTP/1.1\r\n"));
+        assert!(reset_for_request_head(
+            false,
+            true,
+            b"POST /x HTTP/1.1\r\n\r\n"
+        ));
+        assert!(!reset_for_request_head(
+            false,
+            false,
+            b"GET /x HTTP/1.1\r\n"
+        ));
+        assert!(!reset_for_request_head(true, false, b"upload body bytes"));
     }
 }
