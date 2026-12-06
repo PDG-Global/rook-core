@@ -320,10 +320,15 @@ impl GuardedConnector {
 ///
 /// Arming is per request: when a pooled connection starts writing a
 /// new request head, the wrapper re-arms for that exchange, so a
-/// write failure on a later pooled request is never swallowed. (Head
-/// detection is a heuristic on the write buffer's own start — an
-/// upload chunk that opens with a request line would disarm early,
-/// costing only this protection for that exchange.)
+/// write failure on a later pooled request is never swallowed. Head
+/// detection is a heuristic on the write buffer's own start, checked
+/// on any write; both failure directions were considered and each
+/// fails safe (review, 2026-12-06): a false reset — an upload chunk
+/// that opens with a full request line — only loses this protection
+/// for that exchange, and a missed reset lets swallowing carry into a
+/// pooled request whose connection is already dead, so the read fails
+/// and the request errors or retries rather than reaching a live
+/// upstream half-sent.
 pub struct EarlyAnswerIo {
     inner: TcpStream,
     scanner: HeadScanner,
@@ -351,20 +356,57 @@ fn reset_for_request_head(armed: bool, writes_dead: bool, buffer: &[u8]) -> bool
 /// Does this write buffer start with an HTTP/1 request line? Pooled
 /// connections write a new request's head as the first bytes of the
 /// exchange, so this marks the next request (and the wrapper's
-/// re-arm point) on a reused connection.
+/// re-arm point) on a reused connection. The method is any RFC 9110
+/// token; the target may be origin-, absolute-, authority- or
+/// asterisk-form.
 fn looks_like_request_head(buffer: &[u8]) -> bool {
-    const METHODS: [&[u8]; 9] = [
-        b"GET", b"POST", b"PUT", b"PATCH", b"DELETE", b"HEAD", b"OPTIONS", b"CONNECT", b"TRACE",
-    ];
     let line = match buffer.iter().position(|byte| *byte == b'\n') {
-        Some(end) => &buffer[..=end.min(buffer.len() - 1)],
+        Some(end) => &buffer[..end],
         None => return false,
     };
     let mut parts = line.splitn(3, |byte| *byte == b' ');
     let method = parts.next().unwrap_or(b"");
     let target = parts.next().unwrap_or(b"");
     let version = parts.next().unwrap_or(b"");
-    METHODS.contains(&method) && !target.is_empty() && version.starts_with(b"HTTP/1.")
+    is_request_token(method) && is_request_target(target) && version.starts_with(b"HTTP/1.")
+}
+
+/// RFC 9110 `token`: one or more `tchar` characters.
+fn is_request_token(bytes: &[u8]) -> bool {
+    fn is_tchar(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+    }
+    !bytes.is_empty() && bytes.iter().all(|byte| is_tchar(*byte))
+}
+
+/// Any of the four RFC 9112 request-target forms: origin (`/path`),
+/// absolute (`scheme://…`), authority (`host:port`), asterisk (`*`).
+fn is_request_target(bytes: &[u8]) -> bool {
+    if bytes.is_empty()
+        || bytes
+            .iter()
+            .any(|byte| matches!(byte, b' ' | b'\r' | b'\n'))
+    {
+        return false;
+    }
+    bytes == b"*" || bytes[0] == b'/' || bytes.contains(&b':')
 }
 
 /// Upstream-response head detection for `EarlyAnswerIo`. Accumulates
@@ -2286,9 +2328,20 @@ mod early_answer_tests {
             b"POST /upload HTTP/1.1\r\nHost: x\r\n\r\n"
         ));
         assert!(looks_like_request_head(b"GET /x HTTP/1.1\r\n"));
+        // RFC 9110 token method, and the four target forms.
+        assert!(looks_like_request_head(b"M-SEARCH /x HTTP/1.1\r\n"));
+        assert!(looks_like_request_head(b"OPTIONS * HTTP/1.1\r\n"));
+        assert!(looks_like_request_head(
+            b"GET http://example.com/x HTTP/1.1\r\n"
+        ));
+        assert!(looks_like_request_head(
+            b"CONNECT example.com:443 HTTP/1.1\r\n"
+        ));
         assert!(!looks_like_request_head(b"HTTP/1.1 200 OK\r\n"));
         assert!(!looks_like_request_head(b"\x00\x01binary upload bytes"));
         assert!(!looks_like_request_head(b"POST no version\r\n"));
+        // A target form outside the four is not a request head.
+        assert!(!looks_like_request_head(b"GET plainword HTTP/1.1\r\n"));
     }
 
     #[test]
