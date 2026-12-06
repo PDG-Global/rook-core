@@ -4,9 +4,10 @@ use std::{
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -20,7 +21,7 @@ use http::{
     },
 };
 use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
-use hyper::body::{Body, Incoming};
+use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper_util::{
     client::legacy::{Client, Error as ClientError, connect::HttpConnector},
     rt::{TokioExecutor, TokioIo, TokioTimer},
@@ -30,10 +31,10 @@ use sha1::{Digest, Sha1};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
-    sync::{Notify, broadcast},
+    sync::{Notify, broadcast, mpsc},
     time::timeout,
 };
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     acme::ChallengeStore,
@@ -53,6 +54,124 @@ type RequestBody = Pin<Box<dyn Body<Data = Bytes, Error = BoxError> + Send + 'st
 pub type ResponseBody = BoxBody<Bytes, BoxError>;
 type ProxyClient = Client<GuardedConnector, RequestBody>;
 type ProxyResult = Result<Response<ResponseBody>, ProxyError>;
+
+/// One request-body frame on its way from the pump task to hyper's
+/// upstream send.
+type BodyFrame = Result<Frame<Bytes>, BoxError>;
+
+/// How long an HTTP/1.x client gets to finish its upload after the
+/// upstream answered early, before the response goes out anyway and the
+/// connection closes. Generous for a loopback or LAN upload, small
+/// enough that a rejected long-distance upload is barely delayed.
+const EARLY_RESPONSE_DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// Why the downstream request body ended, as seen by the pump. Recorded
+/// so an upstream that died first cannot rewrite the cause: a body that
+/// tripped the size cap is the client's 413 however the upstream
+/// connection behaved afterwards.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PumpedBodyEnd {
+    /// `Limited` tripped the per-site size cap.
+    LengthLimit,
+    /// The body idle timeout fired inside the wrapper.
+    IdleTimeout,
+    /// Any other body error (client vanished, h2 stream reset, …).
+    Failed,
+}
+
+/// The pump's terminal record, shared with the request path.
+#[derive(Default)]
+struct BodyPumpState {
+    end: Mutex<Option<PumpedBodyEnd>>,
+}
+
+impl BodyPumpState {
+    fn record(&self, error: &BoxError) -> PumpedBodyEnd {
+        let end = if error.is::<http_body_util::LengthLimitError>() {
+            PumpedBodyEnd::LengthLimit
+        } else if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+        {
+            PumpedBodyEnd::IdleTimeout
+        } else {
+            PumpedBodyEnd::Failed
+        };
+        *self.end.lock().expect("body pump state poisoned") = Some(end);
+        end
+    }
+
+    fn end(&self) -> Option<PumpedBodyEnd> {
+        *self.end.lock().expect("body pump state poisoned")
+    }
+}
+
+/// The upstream-facing half of the pump: yields the frames the pump
+/// forwards, carrying the original body's size hint so hyper keeps the
+/// client's Content-Length framing instead of falling back to chunked.
+struct PumpedBody {
+    frames: mpsc::Receiver<BodyFrame>,
+    hint: SizeHint,
+}
+
+impl Body for PumpedBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        self.frames.poll_recv(context)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.hint
+    }
+}
+
+/// Pumps the downstream request body toward the upstream, keeping the
+/// two sides' fates apart (found behind a CDN, 2026-12-06): when the
+/// upstream answers early and closes without draining the body, hyper's
+/// connection task tears its body channel down, and that error used to
+/// propagate into the downstream stream — h2 clients got RST_STREAM
+/// INTERNAL_ERROR instead of a status, h1 clients a TCP reset. With the
+/// pump, Rook owns the downstream body: an upstream that stops reading
+/// just flips the pump into draining (the h2 flow-control window keeps
+/// moving, the client finishes its upload), the service returns the
+/// upstream's response or a clean 502, and the downstream stream ends
+/// after the status, not instead of it.
+async fn pump_request_body(
+    mut body: RequestBody,
+    frames: mpsc::Sender<BodyFrame>,
+    state: Arc<BodyPumpState>,
+) {
+    let mut forwarding = true;
+    loop {
+        match body.frame().await {
+            Some(Ok(frame)) => {
+                if forwarding && frames.send(Ok(frame)).await.is_err() {
+                    // The upstream is done with the body — an early
+                    // response, or the connection died. Keep reading so
+                    // the client can finish (or trip its own cap), but
+                    // forward nothing more.
+                    forwarding = false;
+                }
+            }
+            Some(Err(error)) => {
+                let end = state.record(&error);
+                if forwarding {
+                    // Hyper still listens: hand the error over so the
+                    // exchange fails with its real cause.
+                    let _ = frames.send(Err(error)).await;
+                }
+                debug!(?end, "request body ended with an error");
+                return;
+            }
+            None => return,
+        }
+    }
+}
 
 /// An HTTP connector that refuses to dial the metrics listener.
 ///
@@ -207,6 +326,16 @@ struct Route {
 struct UpstreamPermits {
     _global: UpstreamPermit,
     _client: ClientUpstreamPermit,
+}
+
+struct ProxyHttp {
+    request: Request<RequestBody>,
+    downstream_http1: bool,
+    permits: UpstreamPermits,
+    activity: Option<ActivityGuard>,
+    upload_tracker: UploadTracker,
+    upstream_wait: Option<UpstreamWaitGuard>,
+    preserve_upstream: Arc<[http::HeaderName]>,
 }
 
 struct WebSocketUpgrade {
@@ -594,6 +723,13 @@ impl AppState {
         let connection_lease = upgrade
             .then(|| request.extensions().get::<ConnectionLease>().cloned())
             .flatten();
+        // The downstream protocol, before prepare_request rewrites the
+        // version for the upstream: HTTP/1.x has no stream reset, so an
+        // early upstream answer ends a large upload differently than h2.
+        let downstream_http1 = matches!(
+            request.version(),
+            http::Version::HTTP_10 | http::Version::HTTP_11
+        );
         let (request, upload_tracker) = prepare_request(
             request,
             RequestPreparation {
@@ -625,14 +761,15 @@ impl AppState {
             })
             .await
         } else {
-            self.proxy_http(
+            self.proxy_http(ProxyHttp {
                 request,
+                downstream_http1,
                 permits,
                 activity,
                 upload_tracker,
                 upstream_wait,
                 preserve_upstream,
-            )
+            })
             .await
         }
     }
@@ -659,15 +796,16 @@ impl AppState {
         Err(ProxyError::UpstreamUnavailable)
     }
 
-    async fn proxy_http(
-        &self,
-        request: Request<RequestBody>,
-        permits: UpstreamPermits,
-        activity: Option<ActivityGuard>,
-        upload_tracker: UploadTracker,
-        upstream_wait: Option<UpstreamWaitGuard>,
-        preserve_upstream: Arc<[http::HeaderName]>,
-    ) -> ProxyResult {
+    async fn proxy_http(&self, input: ProxyHttp) -> ProxyResult {
+        let ProxyHttp {
+            request,
+            downstream_http1,
+            permits,
+            activity,
+            upload_tracker,
+            upstream_wait,
+            preserve_upstream,
+        } = input;
         let _upstream_wait = upstream_wait;
         let started = std::time::Instant::now();
         // Retry seed, captured before the request is consumed: a pooled
@@ -686,6 +824,26 @@ impl AppState {
         } else {
             None
         };
+        // A request with a body goes through the pump so an early
+        // upstream answer cannot tear the downstream stream down with
+        // it; a bodyless request has nothing to protect and takes the
+        // direct path.
+        let (request, pump) = if request.body().is_end_stream() {
+            (request, None)
+        } else {
+            let (parts, body) = request.into_parts();
+            let hint = body.size_hint();
+            // Bounded: backpressure paces the downstream read at the
+            // upstream's write rate, as the direct hand-off did.
+            let (frames, receiver) = mpsc::channel(8);
+            let state = Arc::new(BodyPumpState::default());
+            let task = tokio::spawn(pump_request_body(body, frames, state.clone()));
+            let body: RequestBody = Box::pin(PumpedBody {
+                frames: receiver,
+                hint,
+            });
+            (Request::from_parts(parts, body), Some((task, state)))
+        };
         let response = with_upload_timeout(
             &upload_tracker,
             self.config.server.request_timeout,
@@ -693,6 +851,48 @@ impl AppState {
             self.client.request(request),
         )
         .await;
+        // The response is settled one way or the other. How the pump
+        // ends depends on the downstream protocol (found behind a
+        // staging 2026-12-06):
+        // - h2: drop the body now; the response goes out while the
+        //   upload is still streaming and the h2 crate ends the stream
+        //   with RST_STREAM(NO_ERROR) per RFC 9113 §8.1 — the client
+        //   stops uploading early, which is the point of the early
+        //   answer.
+        // - h1: there is no stream reset. Writing the response while
+        //   bytes are still arriving ends in a close with unread data
+        //   — a TCP reset that can race the response off the wire. Give
+        //   the client a grace to finish its upload (loopback uploads
+        //   land well inside it; a long-distance relay burns the grace
+        //   and still gets its status before the close). A body that
+        //   drains in time also leaves the connection reusable.
+        let pump_end = match pump {
+            Some((mut task, state)) => {
+                // Only an end recorded while the upstream was still in
+                // play may rewrite the upstream's answer. Anything the
+                // drain sees after the settle — a client stalling into
+                // its idle timeout once the race is lost, say — is
+                // noise: the 502 was already earned.
+                let end = state.end();
+                if downstream_http1 {
+                    let _ = timeout(EARLY_RESPONSE_DRAIN_GRACE, &mut task).await;
+                }
+                task.abort();
+                end
+            }
+            None => None,
+        };
+        let response = match response {
+            Ok(Err(error)) => match pump_end {
+                // The body told us why it ended; an upstream that died
+                // first must not rewrite a 413 or a client-side timeout
+                // into a 502.
+                Some(PumpedBodyEnd::LengthLimit) => Err(ProxyError::BodyTooLarge),
+                Some(PumpedBodyEnd::IdleTimeout) => Err(ProxyError::Timeout),
+                _ => Ok(Err(error)),
+            },
+            other => other,
+        };
         let response = match response {
             // Inner Err: the client call itself failed. Outer Err is the
             // upload timeout, which is never retried (Harry: the
@@ -1372,10 +1572,28 @@ fn upstream_request_error(error: impl std::error::Error) -> ProxyError {
         if error.is::<http_body_util::LengthLimitError>() {
             return ProxyError::BodyTooLarge;
         }
-        if let Some(error) = error.downcast_ref::<std::io::Error>()
-            && error.kind() == std::io::ErrorKind::TimedOut
-        {
-            return ProxyError::Timeout;
+        if let Some(error) = error.downcast_ref::<std::io::Error>() {
+            if error.kind() == std::io::ErrorKind::TimedOut {
+                return ProxyError::Timeout;
+            }
+            // The early-answer race: the upstream responded and closed
+            // while the body was still streaming, and the close (RST on
+            // unread data) won against its own response on the wire. The
+            // client gets a 502 — the same answer Caddy gives here —
+            // and this is the one post-accept failure an operator needs
+            // at info, because it means the upstream never saw the whole
+            // request (found behind a CDN, 2026-12-06).
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            ) {
+                info!(
+                    error = %error,
+                    "upstream closed while the request body was in flight"
+                );
+            }
         }
         source = error.source();
     }

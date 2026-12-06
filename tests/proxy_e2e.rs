@@ -3728,3 +3728,206 @@ trap_paths = ["/wp-admin"]
     }
     panic!("Rook could not bind a free loopback port after five attempts");
 }
+
+/// An upstream that answers the moment the request head arrives and
+/// closes without reading a byte of the body — an API gateway's
+/// unauthenticated upload-endpoint shape (staging A/B, 2026-12-06).
+async fn spawn_early_response_upstream(response: &'static str) -> (SocketAddr, TaskGuard) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let _ = read_head(&mut stream).await;
+                let _ = stream.write_all(response.as_bytes()).await;
+                // Closing with the body unread sends a RST after the
+                // response: the race the fix has to survive.
+            });
+        }
+    });
+    (addr, TaskGuard(task))
+}
+
+#[tokio::test]
+async fn an_early_upstream_response_reaches_an_http1_client_still_uploading() {
+    // Before the body pump, the upstream's death tore the downstream
+    // stream down with it: the client got a TCP reset instead of a
+    // status. Now the response always goes out — the upstream's own
+    // 401 when it wins the race against the reset, a well-formed 502
+    // when it does not (Caddy's answer in the same spot).
+    let (upstream, _upstream_task) = spawn_early_response_upstream(
+        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let rook = spawn_rook(&[upstream], "", "").await;
+    let mut stream = TcpStream::connect(rook.addr).await.unwrap();
+    stream
+        .write_all(
+            b"POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 524288\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    // Part of the body, then silence: the upload is still open when the
+    // upstream answers. The drain grace lets the response come out
+    // before the connection ends, so read well past the grace.
+    stream.write_all(&[0u8; 4096]).await.unwrap();
+    let response = timeout(Duration::from_secs(10), read_response(&mut stream))
+        .await
+        .expect("the response must arrive, grace or not");
+    assert!(
+        response.status == 401 || response.status == 502,
+        "a status, never a reset: got {}",
+        response.status
+    );
+}
+
+#[tokio::test]
+async fn an_early_upstream_response_reaches_an_http1_client_that_finished_uploading() {
+    // The loopback shape of the staging test: a body small enough
+    // to land in the drain grace finishes uploading, and the client
+    // reads a clean status — 10/10, where the reset used to take most.
+    let (upstream, _upstream_task) = spawn_early_response_upstream(
+        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let rook = spawn_rook(&[upstream], "", "").await;
+    let mut stream = TcpStream::connect(rook.addr).await.unwrap();
+    stream
+        .write_all(
+            b"POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 65536\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    stream.write_all(&[0u8; 65536]).await.unwrap();
+    let response = timeout(Duration::from_secs(10), read_response(&mut stream))
+        .await
+        .expect("the response must arrive once the body is drained");
+    assert!(
+        response.status == 401 || response.status == 502,
+        "a status, never a reset: got {}",
+        response.status
+    );
+    // The drained body leaves the connection reusable: a second request
+    // on it gets its own answer, where the old code closed (or reset)
+    // the socket under the client's feet.
+    stream
+        .write_all(b"GET /upload HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        .await
+        .expect("the connection survived the early response");
+    let second = timeout(Duration::from_secs(10), read_response(&mut stream))
+        .await
+        .expect("the connection survived the early response");
+    assert_eq!(second.status, 401);
+}
+
+/// A request body that yields one chunk and then stays open: the upload
+/// is in flight when the upstream answers, which is the shape under
+/// test.
+struct HeldOpenBody {
+    chunk: Option<Bytes>,
+}
+
+impl hyper::body::Body for HeldOpenBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        match self.chunk.take() {
+            Some(chunk) => std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk)))),
+            None => std::task::Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn an_early_upstream_response_reaches_an_http2_client_still_uploading() {
+    // The h2 half of the staging bug: the client got RST_STREAM
+    // INTERNAL_ERROR with no status. RFC 9113 §8.1 wants the response
+    // and then RST_STREAM(NO_ERROR); hyper's send_request must resolve
+    // with a status, and the connection must stay usable after.
+    let certificate = TestCertificate::generate("example.com");
+    let (upstream, _upstream_task) = spawn_early_response_upstream(
+        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let rook = spawn_https_rook(upstream, &certificate, "").await;
+    let config = tls_client_config(&[&certificate], TLS13_VERSIONS, &[b"h2"]);
+    let stream = timeout(
+        IO_TIMEOUT,
+        connect_tls(rook.https_addr, "example.com", config),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (mut sender, connection) = hyper::client::conn::http2::handshake::<_, _, HeldOpenBody>(
+        TokioExecutor::new(),
+        TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    let connection_task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let _connection_task = TaskGuard(connection_task);
+
+    let request = hyper::Request::builder()
+        .method("POST")
+        .uri("https://example.com/upload")
+        .body(HeldOpenBody {
+            chunk: Some(Bytes::from_static(b"the start of a large upload")),
+        })
+        .unwrap();
+    let response = timeout(Duration::from_secs(10), sender.send_request(request))
+        .await
+        .expect("the response must arrive")
+        .expect("a stream reset with no status was the bug");
+    assert!(
+        response.status() == 401 || response.status() == 502,
+        "a status, never a bare reset: got {}",
+        response.status()
+    );
+
+    // The stream ended after the response, so the connection lives: a
+    // second request over it gets its own answer.
+    let second = hyper::Request::builder()
+        .method("GET")
+        .uri("https://example.com/upload")
+        .body(HeldOpenBody { chunk: None })
+        .unwrap();
+    let second = timeout(Duration::from_secs(10), sender.send_request(second))
+        .await
+        .expect("the connection survived the early response")
+        .expect("the connection survived the early response");
+    assert_eq!(second.status(), 401);
+}
+
+#[tokio::test]
+async fn an_early_upstream_response_does_not_rewrite_a_413() {
+    // A body over the cap that the upstream also refuses early: the
+    // 413 is the client's answer, not a 502 from the upstream's death
+    // racing first — the pump records why the body ended.
+    let (upstream, _upstream_task) = spawn_early_response_upstream(
+        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let rook = spawn_rook(&[upstream], "max_request_body_bytes = 1024", "").await;
+    let mut stream = TcpStream::connect(rook.addr).await.unwrap();
+    stream
+        .write_all(b"POST /upload HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n")
+        .await
+        .unwrap();
+    stream.write_all(b"800\r\n").await.unwrap();
+    stream.write_all(&[0u8; 2048]).await.unwrap();
+    let response = timeout(Duration::from_secs(10), read_response(&mut stream))
+        .await
+        .expect("the 413 must arrive");
+    assert_eq!(response.status, 413, "the cap, not the upstream's death");
+}
