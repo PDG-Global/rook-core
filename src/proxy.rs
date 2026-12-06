@@ -241,7 +241,11 @@ async fn pump_request_body(
                 // terminator. Keep draining the client's body under
                 // the size cap and idle timeout.
                 if frames.take().is_some() {
-                    info!("upstream answered before the request body finished; ending the upstream body and draining the rest");
+                    // Debug, not info: this fires on every early
+                    // answer, which is routine under abuse-shaped
+                    // traffic. The wrapper's swallowed-write line
+                    // stays at info as the noteworthy signal.
+                    debug!("upstream answered before the request body finished; ending the upstream body and draining the rest");
                 }
             }
         }
