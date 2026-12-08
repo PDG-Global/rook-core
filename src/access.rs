@@ -51,12 +51,6 @@ pub(crate) fn truncate_value(value: String, max: usize) -> String {
 /// past a naive match as `//reset/x` or `/%72eset/x`), then lossy
 /// UTF-8-decoded. The logged path keeps its original form; the
 /// normalized form is only for matching.
-/// True once `until` has passed (the backoff has elapsed). Kept as a
-/// named helper so the test can pin the semantics.
-fn backoff_elapsed(until: std::time::Instant) -> bool {
-    std::time::Instant::now() >= until
-}
-
 fn normalize_path(path: &str) -> String {
     let mut bytes = Vec::with_capacity(path.len());
     let mut chars = path.as_bytes().iter().peekable();
@@ -166,16 +160,24 @@ pub fn strip_matrix_params(path: &str) -> String {
     // too, and the session id must not reach the log.
     path.split('/')
         .map(|seg| {
-            let cut = seg
-                .char_indices()
-                .find_map(|(i, c)| {
-                    let is_delim = c == ';'
-                        || (c == '%'
-                            && seg.len() >= i + 3
-                            && seg[i + 1..i + 3].eq_ignore_ascii_case("3b"));
-                    if is_delim { Some(i) } else { None }
-                })
-                .unwrap_or(seg.len());
+            // Compare BYTES: a multi-byte char right after '%' makes a
+            // [i+1..i+3] str slice end inside that char and panic — and
+            // a client can send exactly that in the path. The cut index
+            // itself always points at an ASCII byte, so slicing there is
+            // a char boundary.
+            let bytes = seg.as_bytes();
+            let mut cut = seg.len();
+            for (i, &byte) in bytes.iter().enumerate() {
+                if byte == b';'
+                    || (byte == b'%'
+                        && bytes
+                            .get(i + 1..i + 3)
+                            .is_some_and(|w| w.eq_ignore_ascii_case(b"3b")))
+                {
+                    cut = i;
+                    break;
+                }
+            }
             seg[..cut].to_string()
         })
         .collect::<Vec<_>>()
@@ -242,6 +244,12 @@ impl AccessEntry {
     }
 }
 
+/// True once `until` has passed (the backoff has elapsed). Kept as a
+/// named helper so the test can pin the semantics.
+fn backoff_elapsed(until: std::time::Instant) -> bool {
+    std::time::Instant::now() >= until
+}
+
 /// Reverse of format_unix_time for the daily-rotation age check:
 /// `2026-12-08T14:00:00Z` to unix seconds. Loose parse (None on any
 /// mismatch) — a line with an odd timestamp just opts out of the age
@@ -268,6 +276,20 @@ fn parse_unix_time(s: &str) -> Option<u64> {
         return None;
     }
     Some(days as u64 * 86_400 + h * 3600 + m * 60 + sec)
+}
+
+/// The file's own age for daily rotation: the first line's timestamp,
+/// falling back to the file's mtime when that line has no usable `ts`
+/// (a partial line from a crashed write) — otherwise time rotation
+/// would wait another 24 h on old data.
+fn open_first_ts(f: &std::fs::File) -> Option<u64> {
+    first_line_ts(f).or_else(|| {
+        f.metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+    })
 }
 
 /// First line's timestamp: the file's age for daily rotation must come
@@ -491,7 +513,7 @@ fn writer_thread(
     // rotate_bytes, and a site restarted more than once a day never saw
     // 24 h of uptime (a 40-day-old file got new lines appended after a
     // restart). Set when the first entry lands in a fresh file.
-    let mut first_ts: Option<u64> = file.as_ref().and_then(first_line_ts);
+    let mut first_ts: Option<u64> = file.as_ref().and_then(open_first_ts);
     while let Some(entry) = rx.blocking_recv() {
         pending.fetch_sub(1, Ordering::Relaxed);
         if file.is_none() {
@@ -500,7 +522,7 @@ fn writer_thread(
                 if let Ok(f) = open_log_file(path.as_path()) {
                     tracing::info!("access log reopened after earlier failure");
                     size = f.metadata().map(|m| m.len()).unwrap_or(0);
-                    first_ts = first_line_ts(&f);
+                    first_ts = open_first_ts(&f);
                     file = Some(f);
                 }
             }
@@ -553,7 +575,7 @@ fn writer_thread(
                 Ok(f2) => {
                     *f = f2;
                     size = f.metadata().map(|m| m.len()).unwrap_or(0);
-                    first_ts = first_line_ts(f);
+                    first_ts = open_first_ts(f);
                 }
                 Err(error) => {
                     tracing::error!(error = %error, "access log cannot reopen after rotation; entries dropped until it recovers");
@@ -640,7 +662,12 @@ fn open_log_file(path: &Path) -> std::io::Result<std::fs::File> {
 /// Rotate `path` → `path.1`, shifting `path.1` → `path.2` … up to `keep`
 /// numbered files; `keep 0` truncates the live file. Best effort: a
 /// rotation failure logs and the writer keeps going.
+#[cfg(test)]
+static ROTATE_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+
 fn rotate(path: &Path, keep: u32, retain_days: u32) -> std::io::Result<()> {
+    #[cfg(test)]
+    ROTATE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
     prune_dir(path, keep, retain_days);
     if keep == 0 {
         std::fs::remove_file(path)?;
@@ -712,6 +739,7 @@ fn prune_dir(path: &Path, keep: u32, retain_days: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn json_has_no_query_and_escapes_injection() {
@@ -933,6 +961,14 @@ mod tests {
         assert_eq!(strip_matrix_params("/x%3Bjsessionid=SECRETJS"), "/x");
         assert_eq!(strip_matrix_params("/x%3bjsessionid=SECRETJS"), "/x");
         assert_eq!(strip_matrix_params("/a%3Bb=1/c;d=2/e"), "/a/c/e");
+        // Hostile bytes a client can send: multi-byte chars after '%'
+        // must not panic (byte-slicing into a char panicked before), and
+        // a trailing '%' or short escape just stays as-is.
+        assert_eq!(strip_matrix_params("/x%aé"), "/x%a");
+        assert_eq!(strip_matrix_params("/x%é"), "/x%é");
+        assert_eq!(strip_matrix_params("/x%"), "/x%");
+        assert_eq!(strip_matrix_params("/x%3Bé"), "/x");
+        assert_eq!(strip_matrix_params("/x%3"), "/x%3");
         // Truncation: attacker-sized paths are capped at the byte bound
         // with a marker, on a char boundary.
         let long_path = "/".to_string() + &"a".repeat(10_000);
@@ -1066,6 +1102,58 @@ mod tests {
         let live = std::fs::read_to_string(&path).unwrap();
         assert!(!live.contains(&old_ts));
         assert_eq!(live.lines().count(), 1);
+    }
+
+    #[test]
+    fn rotation_backoff_gates_a_failing_rotate() {
+        // Writer-level: with a read-only dir every rotate fails; two
+        // entries in quick succession must attempt rotation ONCE (the
+        // second is gated by the 60 s backoff), not once per entry. The
+        // helper-level test alone would not catch the writer going back
+        // to `elapsed()` semantics.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.log");
+        let old_ts = format_unix_time(1_760_000_000);
+        let config = crate::config::AccessLogConfig {
+            enabled: true,
+            path: path.to_string_lossy().to_string(),
+            rotate_bytes: 64,
+            keep: 3,
+            retain_days: 30,
+            redact_prefixes: vec![],
+            redact_case_insensitive: false,
+        };
+        ROTATE_ATTEMPTS.store(0, Ordering::Relaxed);
+        // Pre-create the live file above the rotation threshold: opening
+        // an EXISTING file works in a read-only dir, but the rotation's
+        // rename fails, so every rotation attempt fails.
+        std::fs::write(
+            &path,
+            format!("{{\"ts\":\"{}\",\"pad\":\"{}\"}}\n", old_ts, "x".repeat(80)),
+        )
+        .unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let dropped = std::sync::Arc::new(AtomicU64::new(0));
+        let (logger, writer) = start(config, dropped);
+        let entry = || AccessEntry {
+            timestamp: std::time::SystemTime::now(),
+            client_ip: "203.0.113.9".parse().unwrap(),
+            peer: "198.51.100.1".parse().unwrap(),
+            method: http::Method::GET,
+            host: "example.com".into(),
+            path: "/x".into(),
+            status: http::StatusCode::OK,
+            bytes: 1,
+            duration: std::time::Duration::from_millis(1),
+            upstream: None,
+            tls: false,
+        };
+        logger.log(entry());
+        logger.log(entry());
+        drop(logger);
+        writer.shutdown(std::time::Duration::from_secs(5));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(ROTATE_ATTEMPTS.load(Ordering::Relaxed), 1);
     }
 
     #[test]
