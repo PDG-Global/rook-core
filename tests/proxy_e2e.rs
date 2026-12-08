@@ -4453,6 +4453,7 @@ async fn access_log_records_requests_and_never_fails_them() {
         keep: 5,
         retain_days: 30,
         redact_prefixes: Vec::new(),
+        redact_case_insensitive: false,
     };
     let (logger, writer) = rookd::access::start(
         config.access_log.clone(),

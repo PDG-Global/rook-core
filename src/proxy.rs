@@ -1132,6 +1132,7 @@ impl AppState {
                 crate::access::sanitize_path(
                     &crate::access::strip_matrix_params(info.path),
                     &self.config.access_log.redact_prefixes,
+                    self.config.access_log.redact_case_insensitive,
                 ),
                 crate::access::MAX_PATH_LEN,
             );

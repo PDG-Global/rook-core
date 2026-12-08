@@ -57,9 +57,9 @@ pub async fn run(config: Config) -> Result<()> {
         pool_idle_total = config.server.upstream_pool_idle * upstreams,
         "upstream connection pool configured"
     );
-    // The structured access log: a bounded channel to a writer task, so
-    // a full channel or a disk error drops entries instead of delaying
-    // requests. None when disabled.
+    // The structured access log: a bounded channel to a dedicated writer
+    // thread, so a full channel or a disk error drops entries instead of
+    // delaying requests. None when disabled.
     let dropped_counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let access_log = if config.access_log.enabled {
         let (logger, writer) =

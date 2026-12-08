@@ -17,7 +17,7 @@ use std::io::Write as IoWrite;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+
 
 use http::{Method, StatusCode};
 use tokio::sync::mpsc;
@@ -47,15 +47,89 @@ pub(crate) fn truncate_value(value: String, max: usize) -> String {
 /// per-site list lives in the deploy config, not here) replaces the rest
 /// of a matching path with `[redacted]`. Matrix parameters are stripped
 /// in `entry()` regardless of prefixes.
-pub fn sanitize_path(path: &str, redact_prefixes: &[String]) -> String {
+/// Normalize a path for redact-prefix matching: consecutive slashes are
+/// collapsed and `%XX` escapes decoded (an attacker can smuggle a prefix
+/// past a naive match as `//reset/x` or `/%72eset/x`), then lossy
+/// UTF-8-decoded. The logged path keeps its original form; the
+/// normalized form is only for matching.
+fn normalize_path(path: &str) -> String {
+    let mut bytes = Vec::with_capacity(path.len());
+    let mut chars = path.as_bytes().iter().peekable();
+    let mut prev_slash = false;
+    while let Some(&b) = chars.next() {
+        if b == b'%' {
+            let hi = chars.next();
+            let lo = chars.next();
+            let dec = match (hi, lo) {
+                (Some(&h), Some(&l)) => {
+                    let h = (h as char).to_digit(16);
+                    let l = (l as char).to_digit(16);
+                    match (h, l) {
+                        (Some(h), Some(l)) => Some((h * 16 + l) as u8),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            match dec {
+                Some(d) => bytes.push(d),
+                None => {
+                    bytes.push(b);
+                    if let Some(&h) = hi {
+                        bytes.push(h);
+                    }
+                    if let Some(&l) = lo {
+                        bytes.push(l);
+                    }
+                }
+            }
+            prev_slash = false;
+            continue;
+        }
+        if b == b'/' && prev_slash {
+            continue;
+        }
+        prev_slash = b == b'/';
+        bytes.push(b);
+    }
+    String::from_utf8_lossy(&bytes).to_string()
+}
+
+/// Redact path secrets. The query string never reaches the log, but
+/// secrets also hide IN the path (reset/verify/download links, matrix
+/// params). `redact_prefixes` (from config — rook-core is public, so the
+/// per-site list lives in the deploy config, not here) replaces the rest
+/// of a matching path with `[redacted]`. Matching is on whole segments
+/// over the NORMALIZED path (collapsed slashes, percent-decoded):
+/// `/reset` must not redact `/resetting/x`, and a prefix without a
+/// trailing slash only matches at a segment boundary.
+/// `case_insensitive` is a config flag: paths are case-sensitive in
+/// principle, but some deployments route case-folded URLs.
+pub fn sanitize_path(path: &str, redact_prefixes: &[String], case_insensitive: bool) -> String {
+    let normalized = normalize_path(path);
+    let haystack = if case_insensitive {
+        normalized.to_lowercase()
+    } else {
+        normalized.clone()
+    };
     for prefix in redact_prefixes {
-        if let Some(rest) = path.strip_prefix(prefix.as_str())
-            && !rest.is_empty()
-        {
+        let needle = if case_insensitive {
+            prefix.to_lowercase()
+        } else {
+            prefix.clone()
+        };
+        let Some(rest) = haystack.strip_prefix(needle.as_str()) else {
+            continue;
+        };
+        // Segment-boundary rule: a prefix that doesn't end in '/' only
+        // redacts when followed by a '/' (or matches nothing after),
+        // so `/reset` doesn't swallow `/resetting/x`.
+        let boundary = needle.ends_with('/') || rest.is_empty() || rest.starts_with('/');
+        if boundary && !rest.is_empty() {
             return format!("{}[redacted]", prefix);
         }
     }
-    path.to_string()
+    normalized
 }
 
 /// Strip matrix parameters (`;jsessionid=…`) from every path segment:
@@ -171,8 +245,9 @@ impl AccessLogger {
     }
 }
 
-/// Build the logger and its writer task. Returns (logger, task); the task
-/// must be spawned by the caller's runtime.
+/// Build the logger and its writer thread. Returns (logger, writer); the
+/// writer runs on a dedicated std::thread (blocking fs I/O must not pin a
+/// runtime worker) and is joined via `AccessWriter::shutdown`.
 /// Handle to the background writer thread. `shutdown()` closes the
 /// channel and joins the thread, so queued lines are flushed instead of
 /// dropped: a restart must not lose the tail of the audit trail.
@@ -246,10 +321,11 @@ fn writer_thread(
                 && let Ok(f) = open_log_file(path.as_path())
             {
                 tracing::info!("access log reopened after earlier failure");
+                size = f.metadata().map(|m| m.len()).unwrap_or(0);
                 file = Some(f);
-                size = std::fs::metadata(path.as_path())
-                    .map(|m| m.len())
-                    .unwrap_or(0);
+                // The current entry was already counted as dropped above;
+                // writing it now would double-count. Skip it.
+                continue;
             }
         }
         if last_warn.elapsed() >= std::time::Duration::from_secs(60) && drops_since_warn > 0 {
@@ -264,15 +340,21 @@ fn writer_thread(
             continue;
         };
         if config.rotate_bytes > 0 && size >= config.rotate_bytes {
-            if let Err(error) = rotate(&path, config.keep, config.retain_days) {
+            let rotated = rotate(&path, config.keep, config.retain_days);
+            if let Err(error) = &rotated {
                 tracing::warn!(error = %error, "access log rotation failed");
             }
-            size = 0;
-            // Reopen the path: the rotated fd points at path.1's inode,
-            // and writing to it would append new lines into the archive.
+            // size must follow the FILE we actually hold: a failed
+            // rotation leaves the live file un-rotated, and trusting
+            // size = 0 would let a later write error truncate the whole
+            // audit log via set_len(0).
+            // Reopen the path: after a successful rotation the old fd
+            // points at path.1's inode, and writing to it would append
+            // new lines into the archive.
             match open_log_file(path.as_path()) {
                 Ok(f2) => {
                     *f = f2;
+                    size = f.metadata().map(|m| m.len()).unwrap_or(0);
                 }
                 Err(error) => {
                     tracing::error!(error = %error, "access log cannot reopen after rotation; entries dropped until it recovers");
@@ -337,8 +419,11 @@ fn open_log_file(path: &Path) -> std::io::Result<std::fs::File> {
         .create(true)
         .append(true)
         .mode(0o640)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640))?;
+    // fchmod the OPEN FILE, not the path: a symlink swapped in between
+    // the check and the chmod must not redirect the fix elsewhere.
+    file.set_permissions(std::fs::Permissions::from_mode(0o640))?;
     Ok(file)
 }
 
@@ -382,9 +467,10 @@ fn numbered(path: &Path, n: u32) -> PathBuf {
 /// numbers above keep+1 left from an earlier larger keep. Other files
 /// and symlink targets are never touched.
 fn prune_dir(path: &Path, keep: u32, retain_days: u32) {
-    if retain_days == 0 {
-        return;
-    }
+    // Files numbered ABOVE keep+1 are deleted regardless of age (they
+    // are leftovers from an earlier, larger keep — retention alone
+    // would keep them forever when retain_days is 0); files at or below
+    // keep+1 follow retain_days (0 = keep everything).
     let cutoff = std::time::SystemTime::now()
         - std::time::Duration::from_secs(u64::from(retain_days) * 86_400);
     let Some(parent) = path.parent() else { return };
@@ -401,73 +487,23 @@ fn prune_dir(path: &Path, keep: u32, retain_days: u32) {
         else {
             continue;
         };
-        if n_str.parse::<u32>().is_err() {
+        let Ok(n) = n_str.parse::<u32>() else {
+            continue;
+        };
+        let f = parent.join(&fname);
+        if n > keep + 1 {
+            let _ = std::fs::remove_file(&f);
             continue;
         }
-        let f = parent.join(&fname);
+        if retain_days == 0 {
+            continue;
+        }
         if let Ok(meta) = std::fs::symlink_metadata(&f)
             && let Ok(mtime) = meta.modified()
             && mtime < cutoff
         {
             let _ = std::fs::remove_file(&f);
         }
-    }
-    let _ = keep;
-}
-
-/// Assemble an entry from a completed request/response pair.
-pub fn entry<T, U>(
-    peer: std::net::SocketAddr,
-    client_ip: IpAddr,
-    request: &http::Request<T>,
-    response: &http::Response<U>,
-    started: Instant,
-    upstream: Option<String>,
-    tls: bool,
-) -> AccessEntry {
-    let bytes = response
-        .headers()
-        .get(http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
-    // Host: HTTP/1.1 uses the Host header, HTTP/2 :authority (surfaced
-    // through the URI authority by the http crate). The authority can
-    // carry `user:pass@…`, and credentials must never reach the log.
-    let host = request
-        .headers()
-        .get(http::header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-        .or_else(|| request.uri().authority().map(|a| a.as_str().to_string()))
-        .map(|h| h.rsplit('@').next().unwrap_or(&h).to_string())
-        .unwrap_or_default();
-    AccessEntry {
-        timestamp: std::time::SystemTime::now(),
-        client_ip,
-        peer: peer.ip(),
-        method: request.method().clone(),
-        host: truncate_value(host, MAX_HOST_LEN),
-        // Path only: the query string can carry secrets and is never
-        // logged. Matrix params are stripped (session ids are secrets),
-        // redact-prefixes are applied by the caller from config, and the
-        // length is capped so an attacker-sized path can't inflate the
-        // queue's memory.
-        path: truncate_value(
-            strip_matrix_params(
-                request
-                    .uri()
-                    .path_and_query()
-                    .map(|pq| pq.path())
-                    .unwrap_or(""),
-            ),
-            MAX_PATH_LEN,
-        ),
-        status: response.status(),
-        bytes,
-        duration: started.elapsed(),
-        upstream,
-        tls,
     }
 }
 
@@ -506,21 +542,180 @@ mod tests {
         assert!(!json.contains('\n'), "{json}");
     }
 
+    /// Set a file's mtime into the past (test-only).
+    fn filetime_set(path: &std::path::Path, t: std::time::SystemTime) {
+        let secs = t
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let stamp = {
+            // unix epoch → YYYYMMDDHHMM.SS for `touch -t`
+            let days = secs / 86_400;
+            let mut year = 1970i64;
+            let mut remaining = days as i64;
+            let leap = |y: i64| (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+            loop {
+                let year_days = if leap(year) { 366 } else { 365 };
+                if remaining < year_days {
+                    break;
+                }
+                remaining -= year_days;
+                year += 1;
+            }
+            let month_lengths: [i64; 12] = if leap(year) {
+                [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+            } else {
+                [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+            };
+            let mut month = 1;
+            for len in month_lengths {
+                if remaining < len {
+                    break;
+                }
+                remaining -= len;
+                month += 1;
+            }
+            let day_secs = secs % 86_400;
+            format!(
+                "{:04}{:02}{:02}{:02}{:02}.{:02}",
+                year,
+                month,
+                remaining + 1,
+                day_secs / 3600,
+                (day_secs % 3600) / 60,
+                day_secs % 60
+            )
+        };
+        std::process::Command::new("touch")
+            .arg("-t")
+            .arg(stamp)
+            .arg(path)
+            .status()
+            .unwrap();
+    }
+
+    #[test]
+    fn prune_dir_deletes_above_keep_and_aged_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.log");
+        let numbered = |n: u32| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(format!(".{n}"));
+            std::path::PathBuf::from(name)
+        };
+        // access.log.1..5 present; keep=2, retain_days=0 (age never
+        // prunes). Files above keep+1 (4 and 5) must go regardless of
+        // age; 1..3 must stay. A foreign file must stay.
+        for n in 1..=5 {
+            std::fs::write(numbered(n), "x").unwrap();
+        }
+        let foreign = dir.path().join("access.log.bak");
+        std::fs::write(&foreign, "keep me").unwrap();
+        prune_dir(&path, 2, 0);
+        assert!(numbered(1).exists());
+        assert!(numbered(2).exists());
+        assert!(numbered(3).exists());
+        assert!(!numbered(4).exists());
+        assert!(!numbered(5).exists());
+        assert!(foreign.exists());
+        // With retain_days set, aged files at or below keep+1 also go.
+        for n in 1..=3 {
+            let f = numbered(n);
+            std::fs::write(&f, "x").unwrap();
+            filetime_set(
+                &f,
+                std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400),
+            );
+        }
+        prune_dir(&path, 2, 30);
+        for n in 1..=3 {
+            assert!(!numbered(n).exists());
+        }
+    }
+
+    #[test]
+    fn shutdown_flushes_queued_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.log");
+        let (logger, writer) = start(
+            crate::config::AccessLogConfig {
+                enabled: true,
+                path: path.to_string_lossy().to_string(),
+                rotate_bytes: 0,
+                keep: 0,
+                retain_days: 0,
+                redact_prefixes: Vec::new(),
+                redact_case_insensitive: false,
+            },
+            std::sync::Arc::new(AtomicU64::new(0)),
+        );
+        for i in 0..5 {
+            logger.log(AccessEntry {
+                timestamp: std::time::SystemTime::now(),
+                client_ip: "203.0.113.9".parse().unwrap(),
+                peer: "198.51.100.1".parse().unwrap(),
+                method: http::Method::GET,
+                host: format!("example-{i}.com"),
+                path: "/orders".to_string(),
+                status: http::StatusCode::OK,
+                bytes: 1,
+                duration: std::time::Duration::from_millis(1),
+                upstream: None,
+                tls: false,
+            });
+        }
+        // Dropping the logger closes the channel; the writer drains the
+        // queue and exits — a restart must not lose the tail of the
+        // audit trail.
+        drop(logger);
+        writer.shutdown();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(content.lines().count(), 5, "all queued lines flushed");
+    }
+
     #[test]
     fn sanitize_and_matrix_and_truncation() {
         // Redact prefixes: reset/verify/download links carry tokens in
         // the path — only the prefix is kept.
         let prefixes = vec!["/reset/".to_string(), "/verify/".to_string()];
         assert_eq!(
-            sanitize_path("/reset/SECRETTOKEN123", &prefixes),
+            sanitize_path("/reset/SECRETTOKEN123", &prefixes, false),
             "/reset/[redacted]"
         );
         assert_eq!(
-            sanitize_path("/verify/abc/def", &prefixes),
+            sanitize_path("/verify/abc/def", &prefixes, false),
             "/verify/[redacted]"
         );
         // No match: the path survives unchanged.
-        assert_eq!(sanitize_path("/orders", &prefixes), "/orders");
+        assert_eq!(sanitize_path("/orders", &prefixes, false), "/orders");
+        // Segment boundaries: `/reset` must not swallow `/resetting/x`,
+        // and a prefix without a trailing slash only redacts at a
+        // boundary.
+        let seg_prefixes = vec!["/reset".to_string()];
+        assert_eq!(
+            sanitize_path("/resetting/x", &seg_prefixes, false),
+            "/resetting/x"
+        );
+        assert_eq!(
+            sanitize_path("/reset/x", &seg_prefixes, false),
+            "/reset[redacted]"
+        );
+        // Normalization defeats smuggling: collapsed slashes and
+        // percent-decoding.
+        assert_eq!(
+            sanitize_path("//reset/x", &seg_prefixes, false),
+            "/reset[redacted]"
+        );
+        assert_eq!(
+            sanitize_path("/%72eset/x", &seg_prefixes, false),
+            "/reset[redacted]"
+        );
+        // Case-insensitive is configurable.
+        assert_eq!(sanitize_path("/RESET/x", &seg_prefixes, false), "/RESET/x");
+        assert_eq!(
+            sanitize_path("/RESET/x", &seg_prefixes, true),
+            "/reset[redacted]"
+        );
         // Matrix params are stripped regardless of prefixes (jsessionid
         // is a secret).
         assert_eq!(strip_matrix_params("/x;jsessionid=SECRETJS"), "/x");

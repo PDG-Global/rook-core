@@ -57,6 +57,10 @@ pub struct AccessLogConfig {
     /// `/reset/[redacted]`). Empty by default; the per-site list belongs
     /// in the deploy config, not the public repo.
     pub redact_prefixes: Vec<String>,
+    /// Case-insensitive redact-prefix matching (paths are
+    /// case-sensitive in principle; some deployments route case-folded
+    /// URLs). Off by default.
+    pub redact_case_insensitive: bool,
 }
 
 impl Default for AccessLogConfig {
@@ -68,6 +72,7 @@ impl Default for AccessLogConfig {
             keep: 5,
             retain_days: 30,
             redact_prefixes: Vec::new(),
+            redact_case_insensitive: false,
         }
     }
 }
@@ -395,6 +400,8 @@ struct RawAccessLogConfig {
     retain_days: u32,
     #[serde(default)]
     redact_prefixes: Vec<String>,
+    #[serde(default)]
+    redact_case_insensitive: bool,
 }
 
 impl Default for RawAccessLogConfig {
@@ -407,6 +414,7 @@ impl Default for RawAccessLogConfig {
             keep: d.keep,
             retain_days: d.retain_days,
             redact_prefixes: Vec::new(),
+            redact_case_insensitive: false,
         }
     }
 }
@@ -443,6 +451,7 @@ impl TryFrom<RawAccessLogConfig> for AccessLogConfig {
             keep: raw.keep,
             retain_days: raw.retain_days,
             redact_prefixes: raw.redact_prefixes,
+            redact_case_insensitive: raw.redact_case_insensitive,
         })
     }
 }
