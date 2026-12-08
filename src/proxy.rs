@@ -672,6 +672,10 @@ pub enum RequestScheme {
 #[derive(Clone)]
 pub struct TlsServerName(pub String);
 
+/// Marks a response as proxied to this upstream, for the access log.
+#[derive(Clone, Debug)]
+pub struct ProxiedUpstream(pub String);
+
 const HOP_BY_HOP: &[&str] = &[
     "connection",
     "keep-alive",
@@ -721,6 +725,10 @@ pub struct AppState {
     shutdown: broadcast::Sender<()>,
     active_tunnels: AtomicUsize,
     tunnel_notify: Notify,
+    /// The structured access log; None when disabled. Entries are
+    /// best-effort — a full channel or a disk error drops them, never
+    /// fails the request.
+    access_log: Option<crate::access::AccessLogger>,
 }
 
 struct Site {
@@ -757,6 +765,9 @@ struct ProxyHttp {
     upload_tracker: UploadTracker,
     upstream_wait: Option<UpstreamWaitGuard>,
     preserve_upstream: Arc<[http::HeaderName]>,
+    /// The upstream selected for this request, recorded on the response
+    /// for the access log.
+    upstream: Uri,
 }
 
 struct WebSocketUpgrade {
@@ -782,8 +793,20 @@ struct RequestPreparation {
     upload_activity: Option<ActivityGuard>,
 }
 
+/// The request's logged pieces bundled together (clippy's
+/// too-many-arguments lint counts free args, not semantics).
+struct AccessRequestInfo<'a> {
+    method: &'a http::Method,
+    host: &'a str,
+    path: &'a str,
+}
+
 impl AppState {
-    pub fn new(config: Config) -> Arc<Self> {
+    pub fn new(
+        config: Config,
+        access_log: Option<crate::access::AccessLogger>,
+        access_log_dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Arc<Self> {
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(Some(config.server.upstream_connect_timeout));
         connector.enforce_http(true);
@@ -792,7 +815,7 @@ impl AppState {
         // ~100ms of wall-clock per hop with the CPU idle (measured on the
         // n2 window 2026-11-14: same cell, 10.3k rps vs 7.2k).
         connector.set_nodelay(true);
-        let metrics = crate::metrics::Metrics::default();
+        let metrics = crate::metrics::Metrics::with_access_log_dropped(access_log_dropped);
         let blocked = config.metrics.enabled.then_some(config.metrics.listen);
         let connector = GuardedConnector {
             inner: connector,
@@ -914,6 +937,7 @@ impl AppState {
             sites,
             client,
             metrics,
+            access_log,
         })
     }
 
@@ -934,6 +958,26 @@ impl AppState {
         request: Request<Incoming>,
     ) -> Result<Response<ResponseBody>, Infallible> {
         self.metrics.request();
+        // Access-log facts captured BEFORE the request moves into
+        // handling: method, host and the query-free path. Logged at every
+        // return — banned and malformed requests are exactly what the
+        // audit needs.
+        let access_started = std::time::Instant::now();
+        let access_method = request.method().clone();
+        // HTTP/2 has no Host header — its :authority is surfaced through
+        // the URI authority. The userinfo strip happens in log_access.
+        let access_host = request
+            .headers()
+            .get(http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .or_else(|| request.uri().authority().map(|a| a.as_str().to_string()))
+            .unwrap_or_default();
+        let access_path = request
+            .uri()
+            .path_and_query()
+            .map(|pq| pq.path().to_string())
+            .unwrap_or_default();
         // A globally banned client is dropped before any work. Request-
         // level bans key on the verified client IP — the same value rate
         // limiting trusts — so a Cloudflare-fronted site bans the
@@ -951,12 +995,42 @@ impl AppState {
                     .strike(peer.ip(), crate::strike::StrikeReason::MalformedRequest);
                 let response = error.into_response();
                 self.metrics.response(response.status().as_u16());
+                self.log_access(
+                    peer,
+                    peer.ip(),
+                    AccessRequestInfo {
+                        method: &access_method,
+                        host: &access_host,
+                        path: &access_path,
+                    },
+                    access_started,
+                    &response,
+                    request
+                        .extensions()
+                        .get::<RequestScheme>()
+                        .is_some_and(|scheme| *scheme == RequestScheme::Https),
+                );
                 return Ok(response);
             }
         };
         if self.strikes_global.is_banned(client_ip) {
             let response = text_response(StatusCode::FORBIDDEN, "banned".to_string());
             self.metrics.response(response.status().as_u16());
+            self.log_access(
+                peer,
+                client_ip,
+                AccessRequestInfo {
+                    method: &access_method,
+                    host: &access_host,
+                    path: &access_path,
+                },
+                access_started,
+                &response,
+                request
+                    .extensions()
+                    .get::<RequestScheme>()
+                    .is_some_and(|scheme| *scheme == RequestScheme::Https),
+            );
             return Ok(response);
         }
         let secure = request
@@ -1010,12 +1084,83 @@ impl AppState {
         if secure {
             apply_hsts(&mut response, &config);
         }
+        self.log_access(
+            peer,
+            client_ip,
+            AccessRequestInfo {
+                method: &access_method,
+                host: &access_host,
+                path: &access_path,
+            },
+            access_started,
+            &response,
+            secure,
+        );
         Ok(response)
+    }
+
+    /// Emit the access-log entry for a completed response. Best effort:
+    /// a full channel or disk error drops it and counts it — the request
+    /// itself never notices.
+    fn log_access(
+        &self,
+        peer: SocketAddr,
+        client_ip: IpAddr,
+        info: AccessRequestInfo<'_>,
+        started: std::time::Instant,
+        response: &Response<ResponseBody>,
+        tls: bool,
+    ) {
+        if let Some(logger) = &self.access_log {
+            let bytes = response
+                .headers()
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            // Secrets never reach the log: matrix params are stripped,
+            // configured prefixes redacted (reset/verify/download links
+            // carry tokens IN the path), and an authority's userinfo is
+            // dropped. Lengths are capped so attacker-sized host/path
+            // values can't inflate the queue's memory.
+            let host = crate::access::truncate_value(
+                info.host
+                    .rsplit('@')
+                    .next()
+                    .unwrap_or(info.host)
+                    .to_string(),
+                crate::access::MAX_HOST_LEN,
+            );
+            let path = crate::access::truncate_value(
+                crate::access::sanitize_path(
+                    &crate::access::strip_matrix_params(info.path),
+                    &self.config.access_log.redact_prefixes,
+                    self.config.access_log.redact_case_insensitive,
+                ),
+                crate::access::MAX_PATH_LEN,
+            );
+            logger.log(crate::access::AccessEntry {
+                timestamp: std::time::SystemTime::now(),
+                client_ip,
+                peer: peer.ip(),
+                method: info.method.clone(),
+                host,
+                path,
+                status: response.status(),
+                bytes,
+                duration: started.elapsed(),
+                upstream: response
+                    .extensions()
+                    .get::<ProxiedUpstream>()
+                    .map(|u| u.0.clone()),
+                tls,
+            });
+        }
     }
 
     async fn handle_inner(
         self: Arc<Self>,
-        peer: SocketAddr,
+        _peer: SocketAddr,
         client_ip: IpAddr,
         mut request: Request<Incoming>,
         activity: Option<ActivityGuard>,
@@ -1186,6 +1331,7 @@ impl AppState {
                 request,
                 downstream_http1,
                 permits,
+                upstream: base.clone(),
                 activity,
                 upload_tracker,
                 upstream_wait,
@@ -1226,6 +1372,7 @@ impl AppState {
             upload_tracker,
             upstream_wait,
             preserve_upstream,
+            upstream,
         } = input;
         let _upstream_wait = upstream_wait;
         let started = std::time::Instant::now();
@@ -1435,13 +1582,18 @@ impl AppState {
         self.metrics
             .upstream_latency(crate::metrics::UpstreamKind::Http, started.elapsed());
         let response = response?.map_err(upstream_client_error)?;
-        Ok(map_response(
+        let mut response = map_response(
             response,
             self.config.server.idle_timeout,
             Some(permits),
             activity,
             &preserve_upstream,
-        ))
+        );
+        // Mark the chosen upstream for the access log.
+        response
+            .extensions_mut()
+            .insert(ProxiedUpstream(upstream.to_string()));
+        Ok(response)
     }
 
     async fn proxy_websocket(self: Arc<Self>, upgrade: WebSocketUpgrade) -> ProxyResult {
@@ -1555,6 +1707,10 @@ impl AppState {
         };
 
         if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+            let mut response = response;
+            response
+                .extensions_mut()
+                .insert(ProxiedUpstream(authority.to_string()));
             return Ok(map_response(
                 response,
                 self.config.server.idle_timeout,
@@ -1593,6 +1749,12 @@ impl AppState {
             }
             connection_task.abort();
         });
+        // Mark the chosen upstream for the access log (the HTTP path does
+        // the same at map_response time).
+        let mut response = response;
+        response
+            .extensions_mut()
+            .insert(ProxiedUpstream(authority.to_string()));
         Ok(map_response(response, idle, None, None, &preserve_upstream))
     }
 

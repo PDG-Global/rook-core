@@ -56,3 +56,24 @@ upstreams = ["http://127.0.0.1:9000"]
 websocket = true
 origins = []
 allow_remote_http = false
+
+# Structured access log (disabled by default). One JSON line per request:
+# verified client IP, peer, method, host, query-free path, status, bytes,
+# duration, upstream, tls. The query string and headers are NEVER logged
+# (tokens hide in both). Paths are matrix-param-stripped, redacted for
+# configured prefixes, and truncated at 2 KB so attacker-sized paths
+# cannot inflate the queue. Writes are non-blocking: a full channel or a
+# disk error drops entries (counted in rook_access_log_dropped_total)
+# rather than delaying requests.
+[access_log]
+enabled = false
+path = "/var/log/rookd-access.log"
+# Size rotation: at rotate_bytes the file becomes path.1 (shifted to
+# keep), and numbered files older than retain_days are pruned (0 keeps
+# forever). keep must be under 1000.
+rotate_bytes = 104857600
+keep = 5
+retain_days = 30
+# Path prefixes whose remaining segments are secrets (reset/verify/
+# download links carry tokens in the path). Fill in per deployment.
+redact_prefixes = []

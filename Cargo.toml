@@ -12,6 +12,7 @@ name = "framing-fuzz"
 path = "fuzz/framing_fuzz.rs"
 
 [dependencies]
+libc = "0.2"
 anyhow = "1"
 base64 = "0.22"
 bytes = "1"

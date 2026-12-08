@@ -429,7 +429,7 @@ fn corpus() -> Vec<(&'static str, String)> {
         // Underscore header names (Rook rejects by design; Caddy passes).
         (
             "underscore-headers",
-            format!("GET / HTTP/1.1\r\nHost: example.com\r\nX_Forwarded_For: 10.0.0.1\r\n\r\n"),
+            "GET / HTTP/1.1\r\nHost: example.com\r\nX_Forwarded_For: 10.0.0.1\r\n\r\n".to_string(),
         ),
         // Absolute-form request target to a foreign authority. Marker-
         // free on purpose: forwarding an absolute-form request is a

@@ -95,6 +95,11 @@ struct Inner {
     /// connections — normal in small amounts (keepalive timeouts), a
     /// symptom worth reading if it climbs.
     upstream_retries: AtomicU64,
+    /// Access-log entries dropped (channel full or a disk error). A
+    /// non-zero count means audit entries were lost — operators must be
+    /// able to see that, or a silent disk failure looks like clean
+    /// logging.
+    access_log_dropped: std::sync::Arc<AtomicU64>,
     /// TCP connections opened to upstreams (attempts that connected).
     /// Next to `requests` this is the churn ratio: connections opened
     /// per request should sit far below 1 at steady state — a ratio
@@ -149,6 +154,21 @@ impl Metrics {
     }
 
     /// A client request entered the proxy.
+    /// Record access-log drops. The writer thread counts drops itself
+    /// (channel full, disk error); this counter mirrors the logger's
+    /// shared count into metrics so /metrics shows it.
+    /// Build metrics with the access-log drop counter shared with the
+    /// writer thread (the same Arc the writer increments and /metrics
+    /// renders).
+    pub fn with_access_log_dropped(counter: std::sync::Arc<AtomicU64>) -> Self {
+        Self {
+            inner: std::sync::Arc::new(Inner {
+                access_log_dropped: counter,
+                ..Inner::default()
+            }),
+        }
+    }
+
     pub fn request(&self) {
         self.inner.requests.fetch_add(1, Ordering::Relaxed);
     }
@@ -265,6 +285,12 @@ impl Metrics {
             out,
             "# HELP rook_requests_total Client requests that entered the proxy.\n# TYPE rook_requests_total counter\nrook_requests_total {}",
             inner.requests.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP rook_access_log_dropped_total Access-log entries dropped (queue full or disk error); audit entries were lost.\n# TYPE rook_access_log_dropped_total counter\nrook_access_log_dropped_total {}",
+            inner.access_log_dropped.load(Ordering::Relaxed)
         );
 
         out.push_str("# HELP rook_responses_total Responses sent, by status class.\n");

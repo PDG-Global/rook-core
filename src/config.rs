@@ -17,6 +17,7 @@ pub struct Config {
     pub server: ServerConfig,
     pub sites: Vec<SiteConfig>,
     pub metrics: MetricsConfig,
+    pub access_log: AccessLogConfig,
 }
 
 /// The loopback-only operational metrics endpoint (plan §8).
@@ -31,6 +32,49 @@ pub struct Config {
 pub struct MetricsConfig {
     pub enabled: bool,
     pub listen: SocketAddr,
+}
+
+/// The structured access log (JSON lines), the request audit trail.
+///
+/// Disabled by default. Writes are best effort: a full channel or a disk
+/// error drops entries and counts them — a request is never delayed or
+/// failed by the log. The path is rotated by size, keeping `keep`
+/// numbered files, so the audit trail cannot grow without bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessLogConfig {
+    pub enabled: bool,
+    /// The file the JSON lines are appended to.
+    pub path: String,
+    /// Rotate when the file reaches this many bytes (0 = never rotate).
+    pub rotate_bytes: u64,
+    /// Numbered files kept after rotation (0 = truncate on rotate).
+    pub keep: u32,
+    /// Days a rotated file is kept before pruning (0 = keep forever).
+    /// Default 30, so the audit trail matches the retention policy.
+    pub retain_days: u32,
+    /// Path prefixes whose remaining segments are secrets and get
+    /// redacted in the log (e.g. `/reset/`, `/verify/` →
+    /// `/reset/[redacted]`). Empty by default; the per-site list belongs
+    /// in the deploy config, not the public repo.
+    pub redact_prefixes: Vec<String>,
+    /// Case-insensitive redact-prefix matching (paths are
+    /// case-sensitive in principle; some deployments route case-folded
+    /// URLs). Off by default.
+    pub redact_case_insensitive: bool,
+}
+
+impl Default for AccessLogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: String::new(),
+            rotate_bytes: 100 * 1024 * 1024,
+            keep: 5,
+            retain_days: 30,
+            redact_prefixes: Vec::new(),
+            redact_case_insensitive: false,
+        }
+    }
 }
 
 impl Default for MetricsConfig {
@@ -325,6 +369,8 @@ struct RawConfig {
     sites: Vec<RawSiteConfig>,
     #[serde(default)]
     metrics: RawMetricsConfig,
+    #[serde(default)]
+    access_log: RawAccessLogConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -341,6 +387,72 @@ impl Default for RawMetricsConfig {
             enabled: d.enabled,
             listen: d.listen.to_string(),
         }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawAccessLogConfig {
+    enabled: bool,
+    path: String,
+    rotate_bytes: u64,
+    keep: u32,
+    retain_days: u32,
+    #[serde(default)]
+    redact_prefixes: Vec<String>,
+    #[serde(default)]
+    redact_case_insensitive: bool,
+}
+
+impl Default for RawAccessLogConfig {
+    fn default() -> Self {
+        let d = AccessLogConfig::default();
+        Self {
+            enabled: d.enabled,
+            path: d.path,
+            rotate_bytes: d.rotate_bytes,
+            keep: d.keep,
+            retain_days: d.retain_days,
+            redact_prefixes: Vec::new(),
+            redact_case_insensitive: false,
+        }
+    }
+}
+
+impl TryFrom<RawAccessLogConfig> for AccessLogConfig {
+    type Error = ConfigError;
+
+    fn try_from(raw: RawAccessLogConfig) -> Result<Self, Self::Error> {
+        if raw.enabled && raw.path.trim().is_empty() {
+            return Err(validation("access_log", "enabled access log needs a path"));
+        }
+        // Bounds: keep+1 is used as a rotation bound and must not
+        // overflow, and absurd rotation/retention values are almost always
+        // a typo.
+        if raw.keep >= 1_000 {
+            return Err(validation("access_log.keep", "keep must be under 1000"));
+        }
+        if raw.retain_days >= 365_000 {
+            return Err(validation(
+                "access_log.retain_days",
+                "retain_days absurdly large",
+            ));
+        }
+        if raw.rotate_bytes > (1u64 << 40) {
+            return Err(validation(
+                "access_log.rotate_bytes",
+                "rotate_bytes absurdly large",
+            ));
+        }
+        Ok(AccessLogConfig {
+            enabled: raw.enabled,
+            path: raw.path,
+            rotate_bytes: raw.rotate_bytes,
+            keep: raw.keep,
+            retain_days: raw.retain_days,
+            redact_prefixes: raw.redact_prefixes,
+            redact_case_insensitive: raw.redact_case_insensitive,
+        })
     }
 }
 
@@ -508,6 +620,7 @@ impl TryFrom<RawConfig> for Config {
             server,
             sites,
             metrics,
+            access_log: raw.access_log.try_into()?,
         })
     }
 }

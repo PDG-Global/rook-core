@@ -57,7 +57,23 @@ pub async fn run(config: Config) -> Result<()> {
         pool_idle_total = config.server.upstream_pool_idle * upstreams,
         "upstream connection pool configured"
     );
-    let state = AppState::new(config.clone());
+    // The structured access log: a bounded channel to a dedicated writer
+    // thread, so a full channel or a disk error drops entries instead of
+    // delaying requests. None when disabled.
+    let dropped_counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    // The writer thread's handle is kept here in run() and joined at
+    // SHUTDOWN, after the servers stop and every logger clone is dropped
+    // — never in a spawn_blocking at start (a bounded join started at
+    // boot expires 5 s in, logs a false "lost" warning, and leaves the
+    // writer detached).
+    let (access_log, writer_handle) = if config.access_log.enabled {
+        let (logger, writer) =
+            crate::access::start(config.access_log.clone(), dropped_counter.clone());
+        (Some(logger), Some(writer))
+    } else {
+        (None, None)
+    };
+    let state = AppState::new(config.clone(), access_log, dropped_counter);
     let trust = crate::trust::TrustPolicy::load(config.server.blocklist_file.as_deref())?;
     let tls = match config.server.https_listen {
         Some(_) => {
@@ -106,6 +122,15 @@ pub async fn run(config: Config) -> Result<()> {
                 }
             }
         }
+    }
+    // Shutdown: the servers are done. Dropping AppState drops the last
+    // logger clone, which closes the channel — the writer drains what
+    // remains and exits. The bounded join keeps a hung disk from holding
+    // the process open past SIGTERM; on timeout it reports the unflushed
+    // count.
+    drop(state);
+    if let Some(writer) = writer_handle {
+        writer.shutdown(std::time::Duration::from_secs(5));
     }
     match first_error {
         Some(error) => Err(error),
@@ -310,7 +335,7 @@ fn spawn_http_connection(
     let max_header_bytes = state.config.server.max_header_bytes;
     let header_read_timeout = state.config.server.header_read_timeout;
     let idle_timeout = state.config.server.idle_timeout;
-    let strikes = state.strikes_global();
+    let _strikes = state.strikes_global();
     connections.spawn(async move {
         let _permit = permit;
         let _gauge = gauge;

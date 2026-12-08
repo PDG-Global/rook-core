@@ -194,3 +194,33 @@ Certificate hashes cover DER certificates in the verified chain. Key hashes cove
 - WebSocket tunneling starts only after a valid upstream 101 response. Rejected upgrades are forwarded as ordinary HTTP responses; invalid upgrade responses return 502.
 - HSTS is added to HTTPS responses when enabled and never to plain HTTP. An upstream HSTS header is not duplicated.
 - Error responses are empty and do not expose upstream addresses or internal errors.
+
+## Access log
+
+`[access_log]` (disabled by default) writes one JSON line per request to
+a size-rotated file: verified client IP, peer, method, host, query-free
+path, status, bytes, duration, upstream, tls.
+
+Guarantees:
+
+- **No secrets.** The query string and request headers are never logged
+  (tokens hide in both). Paths are matrix-param-stripped
+  (`;jsessionid=…`), and prefixes listed in `redact_prefixes` (reset /
+  verify / download links carry tokens in the path) are logged as
+  `prefix[redacted]`. A URI authority's `user:pass@` userinfo is dropped.
+- **Never blocks a request.** Entries go over a bounded channel to a
+  dedicated writer thread; a full channel or a disk error drops entries
+  and counts them in `rook_access_log_dropped_total` on `/metrics`
+  instead of delaying or failing requests. Host and path are truncated
+  (255 bytes / 2 KB) so attacker-sized values cannot inflate the queue.
+- **Rotation and retention.** At `rotate_bytes` the file becomes
+  `path.1` (shifted up to `keep`, which must be under 1000), and
+  numbered files older than `retain_days` are pruned at startup and on
+  rotation (0 keeps forever). The file is opened 0640 regardless of
+  umask; a symlink or non-regular file at the path is refused.
+- **Honest drops.** Partial writes are truncated back so every line
+  stays whole, and drop warnings are rate-limited to one per minute.
+
+Malformed-request rejects produced inside rookd are logged; hyper-level
+parse rejections (invalid request lines, h2 PROTOCOL_ERROR) are refused
+before the handler runs and are not logged.
