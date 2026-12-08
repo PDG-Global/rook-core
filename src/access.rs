@@ -665,6 +665,12 @@ fn open_log_file(path: &Path) -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 static ROTATE_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 
+/// Tests run in parallel; the attempt counter is process-global, so the
+/// tests that observe it (and other tests that call rotate) must not run
+/// concurrently.
+#[cfg(test)]
+static ROTATE_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn rotate(path: &Path, keep: u32, retain_days: u32) -> std::io::Result<()> {
     #[cfg(test)]
     ROTATE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
@@ -964,7 +970,7 @@ mod tests {
         // Hostile bytes a client can send: multi-byte chars after '%'
         // must not panic (byte-slicing into a char panicked before), and
         // a trailing '%' or short escape just stays as-is.
-        assert_eq!(strip_matrix_params("/x%aé"), "/x%a");
+        assert_eq!(strip_matrix_params("/x%aé"), "/x%aé");
         assert_eq!(strip_matrix_params("/x%é"), "/x%é");
         assert_eq!(strip_matrix_params("/x%"), "/x%");
         assert_eq!(strip_matrix_params("/x%3Bé"), "/x");
@@ -1058,6 +1064,8 @@ mod tests {
 
     #[test]
     fn daily_rotation_uses_the_files_own_age() {
+        // Shares the attempt counter with the backoff test — serialize.
+        let _serial = ROTATE_TEST_SERIAL.lock().unwrap();
         // A 40-day-old live file must rotate on the first write after a
         // restart, not collect another day of entries (the uptime-based
         // check missed exactly this).
@@ -1106,6 +1114,7 @@ mod tests {
 
     #[test]
     fn rotation_backoff_gates_a_failing_rotate() {
+        let _serial = ROTATE_TEST_SERIAL.lock().unwrap();
         // Writer-level: with a read-only dir every rotate fails; two
         // entries in quick succession must attempt rotation ONCE (the
         // second is gated by the 60 s backoff), not once per entry. The
