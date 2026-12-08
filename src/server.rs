@@ -57,7 +57,17 @@ pub async fn run(config: Config) -> Result<()> {
         pool_idle_total = config.server.upstream_pool_idle * upstreams,
         "upstream connection pool configured"
     );
-    let state = AppState::new(config.clone());
+    // The structured access log: a bounded channel to a writer task, so
+    // a full channel or a disk error drops entries instead of delaying
+    // requests. None when disabled.
+    let access_log = if config.access_log.enabled {
+        let (logger, writer) = crate::access::start(config.access_log.clone());
+        tokio::spawn(writer);
+        Some(logger)
+    } else {
+        None
+    };
+    let state = AppState::new(config.clone(), access_log);
     let trust = crate::trust::TrustPolicy::load(config.server.blocklist_file.as_deref())?;
     let tls = match config.server.https_listen {
         Some(_) => {

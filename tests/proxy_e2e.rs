@@ -2217,7 +2217,7 @@ async fn acme_http01_challenge_is_served_before_plain_http_redirect() {
             certificate.key_path.display()
         ),
     );
-    let state = AppState::new(Config::parse(&input).unwrap());
+    let state = AppState::new(Config::parse(&input).unwrap(), None);
     assert!(state.acme_challenges.insert(
         "Example.COM",
         "test-token",
@@ -4403,5 +4403,91 @@ async fn an_interim_continue_does_not_arm_the_wrapper() {
         received.load(Ordering::SeqCst),
         262144,
         "the body did not arrive complete through the interim continue"
+    );
+}
+
+/// The access log records one JSON line per served request — method,
+/// host, query-free path, status — and NEVER fails a request: point the
+/// log at a path that cannot be created, every entry is dropped, and
+/// traffic still succeeds.
+#[tokio::test]
+async fn access_log_records_requests_and_never_fails_them() {
+    let upstream = free_addr().await;
+    let input = rook_config(free_addr().await, &[upstream], "", "");
+    let mut config = Config::parse(&input).unwrap();
+
+    async fn serve_once(state: &std::sync::Arc<AppState>) -> (std::net::SocketAddr, TaskGuard) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let service_state = std::sync::Arc::clone(state);
+        let task = tokio::spawn(async move {
+            loop {
+                let (stream, peer) = listener.accept().await.unwrap();
+                let service_state = std::sync::Arc::clone(&service_state);
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(move |mut request| {
+                        request.extensions_mut().insert(RequestScheme::Http);
+                        std::sync::Arc::clone(&service_state).handle(peer, request)
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        (addr, TaskGuard(task))
+    }
+
+    // Case 1: a real log file gets one JSON line per request, WITHOUT
+    // the query string (secrets never land in the log).
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("access.log");
+    config.access_log = rookd::config::AccessLogConfig {
+        enabled: true,
+        path: log_path.to_string_lossy().to_string(),
+        rotate_bytes: 100 * 1024 * 1024,
+        keep: 5,
+    };
+    let (logger, writer) = rookd::access::start(config.access_log.clone());
+    tokio::spawn(writer);
+    let state = AppState::new(config.clone(), Some(logger));
+    let (addr, _task1) = serve_once(&state).await;
+    let response = send_request(
+        addr,
+        "GET /orders?id=42 HTTP/1.1\r\nHost: unknown-host.example\r\n\r\n",
+    )
+    .await;
+    // Unknown host: 404 (recorded as a pre-site offence — exactly what
+    // the audit needs).
+    assert!(
+        response.status == 404 || response.status == 403,
+        "{}",
+        response.status
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let line = std::fs::read_to_string(&log_path).unwrap();
+    assert!(line.contains("\"method\":\"GET\""), "{line}");
+    assert!(line.contains("\"path\":\"/orders\""), "{line}");
+    assert!(line.contains("\"host\":\"unknown-host.example\""), "{line}");
+    assert!(!line.contains("id=42"), "{line}");
+    assert!(line.contains("\"status\":"), "{line}");
+
+    // Case 2: the log path cannot be created — the request must STILL
+    // succeed (a disk problem never fails traffic).
+    let mut config2 = config.clone();
+    config2.access_log.path = "/proc/nonexistent-dir/access.log".to_string();
+    let (logger2, writer2) = rookd::access::start(config2.access_log.clone());
+    tokio::spawn(writer2);
+    let state2 = AppState::new(config2, Some(logger2));
+    let (addr2, _task2) = serve_once(&state2).await;
+    let response2 = send_request(
+        addr2,
+        "GET /orders HTTP/1.1\r\nHost: unknown-host.example\r\n\r\n",
+    )
+    .await;
+    assert!(
+        response2.status == 404 || response2.status == 403,
+        "{}",
+        response2.status
     );
 }

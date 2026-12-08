@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod access;
 pub mod acme;
 pub mod body;
 pub mod certificates;

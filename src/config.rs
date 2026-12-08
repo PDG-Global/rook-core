@@ -17,6 +17,7 @@ pub struct Config {
     pub server: ServerConfig,
     pub sites: Vec<SiteConfig>,
     pub metrics: MetricsConfig,
+    pub access_log: AccessLogConfig,
 }
 
 /// The loopback-only operational metrics endpoint (plan §8).
@@ -31,6 +32,34 @@ pub struct Config {
 pub struct MetricsConfig {
     pub enabled: bool,
     pub listen: SocketAddr,
+}
+
+/// The structured access log (JSON lines), the request audit trail.
+///
+/// Disabled by default. Writes are best effort: a full channel or a disk
+/// error drops entries and counts them — a request is never delayed or
+/// failed by the log. The path is rotated by size, keeping `keep`
+/// numbered files, so the audit trail cannot grow without bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessLogConfig {
+    pub enabled: bool,
+    /// The file the JSON lines are appended to.
+    pub path: String,
+    /// Rotate when the file reaches this many bytes (0 = never rotate).
+    pub rotate_bytes: u64,
+    /// Numbered files kept after rotation (0 = truncate on rotate).
+    pub keep: u32,
+}
+
+impl Default for AccessLogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: String::new(),
+            rotate_bytes: 100 * 1024 * 1024,
+            keep: 5,
+        }
+    }
 }
 
 impl Default for MetricsConfig {
@@ -325,6 +354,8 @@ struct RawConfig {
     sites: Vec<RawSiteConfig>,
     #[serde(default)]
     metrics: RawMetricsConfig,
+    #[serde(default)]
+    access_log: RawAccessLogConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -341,6 +372,43 @@ impl Default for RawMetricsConfig {
             enabled: d.enabled,
             listen: d.listen.to_string(),
         }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawAccessLogConfig {
+    enabled: bool,
+    path: String,
+    rotate_bytes: u64,
+    keep: u32,
+}
+
+impl Default for RawAccessLogConfig {
+    fn default() -> Self {
+        let d = AccessLogConfig::default();
+        Self {
+            enabled: d.enabled,
+            path: d.path,
+            rotate_bytes: d.rotate_bytes,
+            keep: d.keep,
+        }
+    }
+}
+
+impl TryFrom<RawAccessLogConfig> for AccessLogConfig {
+    type Error = ConfigError;
+
+    fn try_from(raw: RawAccessLogConfig) -> Result<Self, Self::Error> {
+        if raw.enabled && raw.path.trim().is_empty() {
+            return Err(validation("access_log", "enabled access log needs a path"));
+        }
+        Ok(AccessLogConfig {
+            enabled: raw.enabled,
+            path: raw.path,
+            rotate_bytes: raw.rotate_bytes,
+            keep: raw.keep,
+        })
     }
 }
 
@@ -508,6 +576,7 @@ impl TryFrom<RawConfig> for Config {
             server,
             sites,
             metrics,
+            access_log: raw.access_log.try_into()?,
         })
     }
 }
