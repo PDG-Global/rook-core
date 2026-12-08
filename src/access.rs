@@ -659,9 +659,6 @@ fn open_log_file(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
-/// Rotate `path` → `path.1`, shifting `path.1` → `path.2` … up to `keep`
-/// numbered files; `keep 0` truncates the live file. Best effort: a
-/// rotation failure logs and the writer keeps going.
 #[cfg(test)]
 static ROTATE_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 
@@ -671,6 +668,9 @@ static ROTATE_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static ROTATE_TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Rotate `path` → `path.1`, shifting `path.1` → `path.2` … up to `keep`
+/// numbered files; `keep 0` truncates the live file. Best effort: a
+/// rotation failure logs and the writer keeps going.
 fn rotate(path: &Path, keep: u32, retain_days: u32) -> std::io::Result<()> {
     #[cfg(test)]
     ROTATE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
@@ -1114,6 +1114,12 @@ mod tests {
 
     #[test]
     fn rotation_backoff_gates_a_failing_rotate() {
+        // Root ignores directory modes, so the 0555 trick cannot fail a
+        // rename — skip the test there (e.g. a root CI runner).
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
         let _serial = ROTATE_TEST_SERIAL.lock().unwrap();
         // Writer-level: with a read-only dir every rotate fails; two
         // entries in quick succession must attempt rotation ONCE (the
@@ -1142,6 +1148,13 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root ignores directory modes, so the 0555 trick cannot fail a
+        // rename — probe and skip the test there (e.g. a root CI runner).
+        if std::fs::File::create(dir.path().join("probe")).is_ok() {
+            std::fs::remove_file(dir.path().join("probe")).unwrap();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
         let dropped = std::sync::Arc::new(AtomicU64::new(0));
         let (logger, writer) = start(config, dropped);
         let entry = || AccessEntry {
