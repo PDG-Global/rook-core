@@ -60,14 +60,21 @@ pub async fn run(config: Config) -> Result<()> {
     // The structured access log: a bounded channel to a writer task, so
     // a full channel or a disk error drops entries instead of delaying
     // requests. None when disabled.
+    let dropped_counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let access_log = if config.access_log.enabled {
-        let (logger, writer) = crate::access::start(config.access_log.clone());
-        tokio::spawn(writer);
+        let (logger, writer) =
+            crate::access::start(config.access_log.clone(), dropped_counter.clone());
+        // The writer is a dedicated std::thread (blocking fs I/O must not
+        // pin a runtime worker). Parking its handle in a blocking task
+        // joins it on shutdown, so queued lines flush instead of dropping.
+        tokio::task::spawn_blocking(move || {
+            writer.shutdown();
+        });
         Some(logger)
     } else {
         None
     };
-    let state = AppState::new(config.clone(), access_log);
+    let state = AppState::new(config.clone(), access_log, dropped_counter);
     let trust = crate::trust::TrustPolicy::load(config.server.blocklist_file.as_deref())?;
     let tls = match config.server.https_listen {
         Some(_) => {
@@ -320,7 +327,7 @@ fn spawn_http_connection(
     let max_header_bytes = state.config.server.max_header_bytes;
     let header_read_timeout = state.config.server.header_read_timeout;
     let idle_timeout = state.config.server.idle_timeout;
-    let strikes = state.strikes_global();
+    let _strikes = state.strikes_global();
     connections.spawn(async move {
         let _permit = permit;
         let _gauge = gauge;

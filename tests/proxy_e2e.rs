@@ -2217,7 +2217,11 @@ async fn acme_http01_challenge_is_served_before_plain_http_redirect() {
             certificate.key_path.display()
         ),
     );
-    let state = AppState::new(Config::parse(&input).unwrap(), None);
+    let state = AppState::new(
+        Config::parse(&input).unwrap(),
+        None,
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    );
     assert!(state.acme_challenges.insert(
         "Example.COM",
         "test-token",
@@ -4447,10 +4451,19 @@ async fn access_log_records_requests_and_never_fails_them() {
         path: log_path.to_string_lossy().to_string(),
         rotate_bytes: 100 * 1024 * 1024,
         keep: 5,
+        retain_days: 30,
+        redact_prefixes: Vec::new(),
     };
-    let (logger, writer) = rookd::access::start(config.access_log.clone());
-    tokio::spawn(writer);
-    let state = AppState::new(config.clone(), Some(logger));
+    let (logger, writer) = rookd::access::start(
+        config.access_log.clone(),
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    );
+    tokio::task::spawn_blocking(move || writer.shutdown());
+    let state = AppState::new(
+        config.clone(),
+        Some(logger),
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    );
     let (addr, _task1) = serve_once(&state).await;
     let response = send_request(
         addr,
@@ -4476,9 +4489,16 @@ async fn access_log_records_requests_and_never_fails_them() {
     // succeed (a disk problem never fails traffic).
     let mut config2 = config.clone();
     config2.access_log.path = "/proc/nonexistent-dir/access.log".to_string();
-    let (logger2, writer2) = rookd::access::start(config2.access_log.clone());
-    tokio::spawn(writer2);
-    let state2 = AppState::new(config2, Some(logger2));
+    let (logger2, writer2) = rookd::access::start(
+        config2.access_log.clone(),
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    );
+    tokio::task::spawn_blocking(move || writer2.shutdown());
+    let state2 = AppState::new(
+        config2,
+        Some(logger2),
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    );
     let (addr2, _task2) = serve_once(&state2).await;
     let response2 = send_request(
         addr2,

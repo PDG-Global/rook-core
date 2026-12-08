@@ -52,6 +52,11 @@ pub struct AccessLogConfig {
     /// Days a rotated file is kept before pruning (0 = keep forever).
     /// Default 30, so the audit trail matches the retention policy.
     pub retain_days: u32,
+    /// Path prefixes whose remaining segments are secrets and get
+    /// redacted in the log (e.g. `/reset/`, `/verify/` →
+    /// `/reset/[redacted]`). Empty by default; the per-site list belongs
+    /// in the deploy config, not the public repo.
+    pub redact_prefixes: Vec<String>,
 }
 
 impl Default for AccessLogConfig {
@@ -62,6 +67,7 @@ impl Default for AccessLogConfig {
             rotate_bytes: 100 * 1024 * 1024,
             keep: 5,
             retain_days: 30,
+            redact_prefixes: Vec::new(),
         }
     }
 }
@@ -387,6 +393,8 @@ struct RawAccessLogConfig {
     rotate_bytes: u64,
     keep: u32,
     retain_days: u32,
+    #[serde(default)]
+    redact_prefixes: Vec<String>,
 }
 
 impl Default for RawAccessLogConfig {
@@ -398,6 +406,7 @@ impl Default for RawAccessLogConfig {
             rotate_bytes: d.rotate_bytes,
             keep: d.keep,
             retain_days: d.retain_days,
+            redact_prefixes: Vec::new(),
         }
     }
 }
@@ -409,12 +418,31 @@ impl TryFrom<RawAccessLogConfig> for AccessLogConfig {
         if raw.enabled && raw.path.trim().is_empty() {
             return Err(validation("access_log", "enabled access log needs a path"));
         }
+        // Bounds: keep+1 is used as a rotation bound and must not
+        // overflow, and absurd rotation/retention values are almost always
+        // a typo.
+        if raw.keep >= 1_000 {
+            return Err(validation("access_log.keep", "keep must be under 1000"));
+        }
+        if raw.retain_days >= 365_000 {
+            return Err(validation(
+                "access_log.retain_days",
+                "retain_days absurdly large",
+            ));
+        }
+        if raw.rotate_bytes > (1u64 << 40) {
+            return Err(validation(
+                "access_log.rotate_bytes",
+                "rotate_bytes absurdly large",
+            ));
+        }
         Ok(AccessLogConfig {
             enabled: raw.enabled,
             path: raw.path,
             rotate_bytes: raw.rotate_bytes,
             keep: raw.keep,
             retain_days: raw.retain_days,
+            redact_prefixes: raw.redact_prefixes,
         })
     }
 }

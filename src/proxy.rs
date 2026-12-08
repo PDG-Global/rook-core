@@ -793,8 +793,20 @@ struct RequestPreparation {
     upload_activity: Option<ActivityGuard>,
 }
 
+/// The request's logged pieces bundled together (clippy's
+/// too-many-arguments lint counts free args, not semantics).
+struct AccessRequestInfo<'a> {
+    method: &'a http::Method,
+    host: &'a str,
+    path: &'a str,
+}
+
 impl AppState {
-    pub fn new(config: Config, access_log: Option<crate::access::AccessLogger>) -> Arc<Self> {
+    pub fn new(
+        config: Config,
+        access_log: Option<crate::access::AccessLogger>,
+        access_log_dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Arc<Self> {
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(Some(config.server.upstream_connect_timeout));
         connector.enforce_http(true);
@@ -803,7 +815,7 @@ impl AppState {
         // ~100ms of wall-clock per hop with the CPU idle (measured on the
         // n2 window 2026-11-14: same cell, 10.3k rps vs 7.2k).
         connector.set_nodelay(true);
-        let metrics = crate::metrics::Metrics::default();
+        let metrics = crate::metrics::Metrics::with_access_log_dropped(access_log_dropped);
         let blocked = config.metrics.enabled.then_some(config.metrics.listen);
         let connector = GuardedConnector {
             inner: connector,
@@ -983,12 +995,17 @@ impl AppState {
                 self.log_access(
                     peer,
                     peer.ip(),
-                    &access_method,
-                    &access_host,
-                    &access_path,
+                    AccessRequestInfo {
+                        method: &access_method,
+                        host: &access_host,
+                        path: &access_path,
+                    },
                     access_started,
                     &response,
-                    false,
+                    request
+                        .extensions()
+                        .get::<RequestScheme>()
+                        .is_some_and(|scheme| *scheme == RequestScheme::Https),
                 );
                 return Ok(response);
             }
@@ -999,9 +1016,11 @@ impl AppState {
             self.log_access(
                 peer,
                 client_ip,
-                &access_method,
-                &access_host,
-                &access_path,
+                AccessRequestInfo {
+                    method: &access_method,
+                    host: &access_host,
+                    path: &access_path,
+                },
                 access_started,
                 &response,
                 request
@@ -1065,9 +1084,11 @@ impl AppState {
         self.log_access(
             peer,
             client_ip,
-            &access_method,
-            &access_host,
-            &access_path,
+            AccessRequestInfo {
+                method: &access_method,
+                host: &access_host,
+                path: &access_path,
+            },
             access_started,
             &response,
             secure,
@@ -1082,9 +1103,7 @@ impl AppState {
         &self,
         peer: SocketAddr,
         client_ip: IpAddr,
-        method: &http::Method,
-        host: &str,
-        path: &str,
+        info: AccessRequestInfo<'_>,
         started: std::time::Instant,
         response: &Response<ResponseBody>,
         tls: bool,
@@ -1096,13 +1115,33 @@ impl AppState {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(0);
+            // Secrets never reach the log: matrix params are stripped,
+            // configured prefixes redacted (reset/verify/download links
+            // carry tokens IN the path), and an authority's userinfo is
+            // dropped. Lengths are capped so attacker-sized host/path
+            // values can't inflate the queue's memory.
+            let host = crate::access::truncate_value(
+                info.host
+                    .rsplit('@')
+                    .next()
+                    .unwrap_or(info.host)
+                    .to_string(),
+                crate::access::MAX_HOST_LEN,
+            );
+            let path = crate::access::truncate_value(
+                crate::access::sanitize_path(
+                    &crate::access::strip_matrix_params(info.path),
+                    &self.config.access_log.redact_prefixes,
+                ),
+                crate::access::MAX_PATH_LEN,
+            );
             logger.log(crate::access::AccessEntry {
                 timestamp: std::time::SystemTime::now(),
                 client_ip,
                 peer: peer.ip(),
-                method: method.clone(),
-                host: host.to_string(),
-                path: path.to_string(),
+                method: info.method.clone(),
+                host,
+                path,
                 status: response.status(),
                 bytes,
                 duration: started.elapsed(),
@@ -1117,7 +1156,7 @@ impl AppState {
 
     async fn handle_inner(
         self: Arc<Self>,
-        peer: SocketAddr,
+        _peer: SocketAddr,
         client_ip: IpAddr,
         mut request: Request<Incoming>,
         activity: Option<ActivityGuard>,
@@ -1664,6 +1703,10 @@ impl AppState {
         };
 
         if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+            let mut response = response;
+            response
+                .extensions_mut()
+                .insert(ProxiedUpstream(authority.to_string()));
             return Ok(map_response(
                 response,
                 self.config.server.idle_timeout,
@@ -1702,6 +1745,12 @@ impl AppState {
             }
             connection_task.abort();
         });
+        // Mark the chosen upstream for the access log (the HTTP path does
+        // the same at map_response time).
+        let mut response = response;
+        response
+            .extensions_mut()
+            .insert(ProxiedUpstream(authority.to_string()));
         Ok(map_response(response, idle, None, None, &preserve_upstream))
     }
 
