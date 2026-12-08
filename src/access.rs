@@ -128,7 +128,10 @@ pub fn sanitize_path(path: &str, redact_prefixes: &[String], case_insensitive: b
             return format!("{}[redacted]", prefix);
         }
     }
-    normalized
+    // No redaction: the LOGGED path is the original form. The normalized
+    // form is only for matching — logging `/%2e%2e/x` as `/../x` or a bad
+    // escape as U+FFFD would corrupt the audit trail.
+    path.to_string()
 }
 
 /// Strip matrix parameters (`;jsessionid=…`) from every path segment:
@@ -534,7 +537,7 @@ fn prune_dir(path: &Path, keep: u32, retain_days: u32) {
             continue;
         };
         let f = parent.join(&fname);
-        if n > keep + 1 {
+        if n > keep {
             let _ = std::fs::remove_file(&f);
             continue;
         }
@@ -644,8 +647,8 @@ mod tests {
             std::path::PathBuf::from(name)
         };
         // access.log.1..5 present; keep=2, retain_days=0 (age never
-        // prunes). Files above keep+1 (4 and 5) must go regardless of
-        // age; 1..3 must stay. A foreign file must stay.
+        // prunes). Files above keep (3, 4 and 5) must go regardless of
+        // age; 1..2 must stay. A foreign file must stay.
         for n in 1..=5 {
             std::fs::write(numbered(n), "x").unwrap();
         }
@@ -654,7 +657,7 @@ mod tests {
         prune_dir(&path, 2, 0);
         assert!(numbered(1).exists());
         assert!(numbered(2).exists());
-        assert!(numbered(3).exists());
+        assert!(!numbered(3).exists());
         assert!(!numbered(4).exists());
         assert!(!numbered(5).exists());
         assert!(foreign.exists());
@@ -708,7 +711,16 @@ mod tests {
         // queue and exits — a restart must not lose the tail of the
         // audit trail.
         drop(logger);
+        // A normally-draining writer joins WELL before the 5 s bound:
+        // the bound must only ever fire on a hung disk, never on the
+        // happy path (a false "did not drain" warning on every start was
+        // the startup-shutdown bug this round fixed).
+        let started_join = std::time::Instant::now();
         writer.shutdown(std::time::Duration::from_secs(5));
+        assert!(
+            started_join.elapsed() < std::time::Duration::from_secs(1),
+            "happy-path shutdown must not reach the bound"
+        );
         let content = std::fs::read_to_string(&path).unwrap();
         assert_eq!(content.lines().count(), 5, "all queued lines flushed");
     }

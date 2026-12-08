@@ -61,18 +61,17 @@ pub async fn run(config: Config) -> Result<()> {
     // thread, so a full channel or a disk error drops entries instead of
     // delaying requests. None when disabled.
     let dropped_counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let access_log = if config.access_log.enabled {
+    // The writer thread's handle is kept here in run() and joined at
+    // SHUTDOWN, after the servers stop and every logger clone is dropped
+    // — never in a spawn_blocking at start (a bounded join started at
+    // boot expires 5 s in, logs a false "lost" warning, and leaves the
+    // writer detached).
+    let (access_log, writer_handle) = if config.access_log.enabled {
         let (logger, writer) =
             crate::access::start(config.access_log.clone(), dropped_counter.clone());
-        // The writer is a dedicated std::thread (blocking fs I/O must not
-        // pin a runtime worker). Parking its handle in a blocking task
-        // joins it on shutdown, so queued lines flush instead of dropping.
-        tokio::task::spawn_blocking(move || {
-            writer.shutdown(std::time::Duration::from_secs(5));
-        });
-        Some(logger)
+        (Some(logger), Some(writer))
     } else {
-        None
+        (None, None)
     };
     let state = AppState::new(config.clone(), access_log, dropped_counter);
     let trust = crate::trust::TrustPolicy::load(config.server.blocklist_file.as_deref())?;
@@ -123,6 +122,15 @@ pub async fn run(config: Config) -> Result<()> {
                 }
             }
         }
+    }
+    // Shutdown: the servers are done. Dropping AppState drops the last
+    // logger clone, which closes the channel — the writer drains what
+    // remains and exits. The bounded join keeps a hung disk from holding
+    // the process open past SIGTERM; on timeout it reports the unflushed
+    // count.
+    drop(state);
+    if let Some(writer) = writer_handle {
+        writer.shutdown(std::time::Duration::from_secs(5));
     }
     match first_error {
         Some(error) => Err(error),
