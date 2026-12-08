@@ -1114,12 +1114,6 @@ mod tests {
 
     #[test]
     fn rotation_backoff_gates_a_failing_rotate() {
-        // Root ignores directory modes, so the 0555 trick cannot fail a
-        // rename — skip the test there (e.g. a root CI runner).
-        #[cfg(unix)]
-        if unsafe { libc::geteuid() } == 0 {
-            return;
-        }
         let _serial = ROTATE_TEST_SERIAL.lock().unwrap();
         // Writer-level: with a read-only dir every rotate fails; two
         // entries in quick succession must attempt rotation ONCE (the
