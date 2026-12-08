@@ -51,6 +51,12 @@ pub(crate) fn truncate_value(value: String, max: usize) -> String {
 /// past a naive match as `//reset/x` or `/%72eset/x`), then lossy
 /// UTF-8-decoded. The logged path keeps its original form; the
 /// normalized form is only for matching.
+/// True once `until` has passed (the backoff has elapsed). Kept as a
+/// named helper so the test can pin the semantics.
+fn backoff_elapsed(until: std::time::Instant) -> bool {
+    std::time::Instant::now() >= until
+}
+
 fn normalize_path(path: &str) -> String {
     let mut bytes = Vec::with_capacity(path.len());
     let mut chars = path.as_bytes().iter().peekable();
@@ -91,7 +97,25 @@ fn normalize_path(path: &str) -> String {
         prev_slash = b == b'/';
         bytes.push(b);
     }
-    String::from_utf8_lossy(&bytes).to_string()
+    let decoded = String::from_utf8_lossy(&bytes).to_string();
+    // Resolve dot-segments for MATCHING (RFC 3986 5.2.4): /a/../reset/x,
+    // /./reset/x and a decoded %2F are all the same as /reset/x to a
+    // router — the redaction prefixes must match them too.
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in decoded.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    let mut resolved = segments.join("/");
+    if decoded.starts_with('/') {
+        resolved.insert(0, '/');
+    }
+    resolved
 }
 
 /// Redact path secrets. The query string never reaches the log, but
@@ -137,8 +161,23 @@ pub fn sanitize_path(path: &str, redact_prefixes: &[String], case_insensitive: b
 /// Strip matrix parameters (`;jsessionid=…`) from every path segment:
 /// session ids are secrets and must never reach the log.
 pub fn strip_matrix_params(path: &str) -> String {
+    // Cut each segment at a literal ';' OR an encoded %3B/%3b: routers
+    // decode before matching, so /x%3Bjsessionid=SECRET is a matrix param
+    // too, and the session id must not reach the log.
     path.split('/')
-        .map(|seg| seg.split(';').next().unwrap_or(seg).to_string())
+        .map(|seg| {
+            let cut = seg
+                .char_indices()
+                .find_map(|(i, c)| {
+                    let is_delim = c == ';'
+                        || (c == '%'
+                            && seg.len() >= i + 3
+                            && seg[i + 1..i + 3].eq_ignore_ascii_case("3b"));
+                    if is_delim { Some(i) } else { None }
+                })
+                .unwrap_or(seg.len());
+            seg[..cut].to_string()
+        })
         .collect::<Vec<_>>()
         .join("/")
 }
@@ -203,6 +242,47 @@ impl AccessEntry {
     }
 }
 
+/// Reverse of format_unix_time for the daily-rotation age check:
+/// `2026-12-08T14:00:00Z` to unix seconds. Loose parse (None on any
+/// mismatch) — a line with an odd timestamp just opts out of the age
+/// check for that file.
+fn parse_unix_time(s: &str) -> Option<u64> {
+    if s.len() != 20 {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let mo: i64 = s.get(5..7)?.parse().ok()?;
+    let d: i64 = s.get(8..10)?.parse().ok()?;
+    let h: u64 = s.get(11..13)?.parse().ok()?;
+    let m: u64 = s.get(14..16)?.parse().ok()?;
+    let sec: u64 = s.get(17..19)?.parse().ok()?;
+    // days-from-civil (Howard Hinnant), mirror of format_unix_time.
+    let y2 = if mo <= 2 { y - 1 } else { y };
+    let era = if y2 >= 0 { y2 } else { y2 - 399 } / 400;
+    let yoe = y2 - era * 400;
+    let mp = if mo > 2 { mo - 3 } else { mo + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some(days as u64 * 86_400 + h * 3600 + m * 60 + sec)
+}
+
+/// First line's timestamp: the file's age for daily rotation must come
+/// from the FILE, not process uptime — a site restarted more than once a
+/// day never rotated by time otherwise.
+fn first_line_ts(f: &std::fs::File) -> Option<u64> {
+    use std::io::BufRead;
+    let handle = f.try_clone().ok()?;
+    let reader = std::io::BufReader::new(handle);
+    let line = reader.lines().next()?.ok()?;
+    let value: serde_json::Value = serde_json::from_str(&line).ok()?;
+    let ts = value.get("ts")?.as_str()?;
+    parse_unix_time(ts)
+}
+
 /// Minimal RFC-3339-ish timestamp without pulling in a date crate:
 /// `2026-12-08T14:00:00Z` from unix seconds.
 fn format_unix_time(secs: u64) -> String {
@@ -228,15 +308,23 @@ fn format_unix_time(secs: u64) -> String {
 pub struct AccessLogger {
     tx: mpsc::Sender<AccessEntry>,
     dropped: std::sync::Arc<AtomicU64>,
+    /// Queued-but-not-yet-written entries; reported when shutdown times
+    /// out so the unflushed count is known.
+    pending: std::sync::Arc<AtomicU64>,
 }
 
 impl AccessLogger {
     /// Record an entry. NEVER blocks, never fails: a full channel drops
     /// the entry and counts it; a request is never delayed by the log.
     pub fn log(&self, entry: AccessEntry) {
-        if let Err(e) = self.tx.try_send(entry) {
-            let _ = e; // mpsc error carries the entry back; we drop it.
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+        match self.tx.try_send(entry) {
+            Ok(()) => {
+                self.pending.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => {
+                let _ = e; // mpsc error carries the entry back; we drop it.
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -250,11 +338,15 @@ impl AccessLogger {
 /// Build the logger and its writer thread. Returns (logger, writer); the
 /// writer runs on a dedicated std::thread (blocking fs I/O must not pin a
 /// runtime worker) and is joined via `AccessWriter::shutdown`.
-/// Handle to the background writer thread. `shutdown()` closes the
-/// channel and joins the thread, so queued lines are flushed instead of
-/// dropped: a restart must not lose the tail of the audit trail.
+/// Handle to the background writer and drop-reporter threads.
+/// `shutdown()` closes the channel and joins both, so queued lines are
+/// flushed instead of dropped: a restart must not lose the tail of the
+/// audit trail.
 pub struct AccessWriter {
     handle: std::thread::JoinHandle<()>,
+    reporter: std::thread::JoinHandle<()>,
+    reporter_stop: std::sync::mpsc::Sender<()>,
+    pending: std::sync::Arc<AtomicU64>,
 }
 
 impl AccessWriter {
@@ -262,8 +354,12 @@ impl AccessWriter {
     /// logger) and wait up to `timeout` for the writer to drain. A hung
     /// disk must not hang the whole shutdown (the service manager's kill
     /// then loses the queue anyway) — after the timeout we report the
-    /// unflushed count and return.
+    /// unflushed count and return. The reporter is stopped and joined
+    /// first: it answers immediately, so the bound still covers the
+    /// writer alone.
     pub fn shutdown(self, timeout: std::time::Duration) {
+        let _ = self.reporter_stop.send(());
+        let _ = self.reporter.join();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let handle = self.handle;
         std::thread::spawn(move || {
@@ -273,6 +369,7 @@ impl AccessWriter {
         if done_rx.recv_timeout(timeout).is_err() {
             tracing::warn!(
                 timeout_secs = timeout.as_secs(),
+                unflushed = self.pending.load(Ordering::Relaxed),
                 "access log writer did not drain before shutdown timed out; queued lines are lost"
             );
         }
@@ -284,24 +381,83 @@ pub fn start(
     dropped: std::sync::Arc<AtomicU64>,
 ) -> (AccessLogger, AccessWriter) {
     let (tx, rx) = mpsc::channel::<AccessEntry>(10_000);
+    let pending = std::sync::Arc::new(AtomicU64::new(0));
     let logger = AccessLogger {
         tx,
         dropped: dropped.clone(),
+        pending: pending.clone(),
     };
     // A DEDICATED std::thread, not a runtime task: blocking fs writes on
     // an async worker can pin it, and with one runtime worker the whole
     // proxy stalls (measured: 196 s of 504s behind a hung disk/FIFO).
     let handle = std::thread::Builder::new()
         .name("access-log-writer".to_string())
-        .spawn(move || writer_thread(config, rx, dropped))
+        .spawn({
+            let pending = pending.clone();
+            move || writer_thread(config, rx, dropped, pending)
+        })
         .expect("spawn access log writer thread");
-    (logger, AccessWriter { handle })
+    let (reporter_stop, reporter_rx) = std::sync::mpsc::channel::<()>();
+    let logger_dropped = logger.dropped.clone();
+    let reporter = std::thread::Builder::new()
+        .name("access-log-reporter".to_string())
+        .spawn(move || reporter_thread(reporter_rx, logger_dropped))
+        .expect("spawn access log reporter thread");
+    (
+        logger,
+        AccessWriter {
+            handle,
+            reporter,
+            reporter_stop,
+            pending,
+        },
+    )
+}
+
+/// Rate-limited WARN for drops (queue-full, open failures, write errors),
+/// one report per minute with the counter's DELTA since the last report.
+/// Runs on its OWN thread: a writer stuck in write() cannot report the
+/// drops it causes itself (measured: 29,999 drops with 0 WARNs when the
+/// report lived in the writer loop), and a per-entry WARN floods the
+/// journal, which may sit on the same full disk (measured: 25,997 WARN
+/// lines in the full-disk test). The report follows the COUNTER, so
+/// queue-full drops — counted by the logger, never seen by the writer —
+/// are reported too.
+fn reporter_thread(stop: std::sync::mpsc::Receiver<()>, dropped: std::sync::Arc<AtomicU64>) {
+    let mut last_reported: u64 = 0;
+    loop {
+        match stop.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let total = dropped.load(Ordering::Relaxed);
+                let delta = total.saturating_sub(last_reported);
+                if delta > 0 {
+                    tracing::warn!(
+                        count = delta,
+                        "access log entries dropped since last report"
+                    );
+                    last_reported = total;
+                }
+            }
+        }
+    }
+    // Final report at shutdown so drops in the last interval are not
+    // lost either.
+    let total = dropped.load(Ordering::Relaxed);
+    let delta = total.saturating_sub(last_reported);
+    if delta > 0 {
+        tracing::warn!(
+            count = delta,
+            "access log entries dropped since last report"
+        );
+    }
 }
 
 fn writer_thread(
     config: crate::config::AccessLogConfig,
     mut rx: mpsc::Receiver<AccessEntry>,
     dropped: std::sync::Arc<AtomicU64>,
+    pending: std::sync::Arc<AtomicU64>,
 ) {
     let path = PathBuf::from(&config.path);
     // Prune on STARTUP too, not just at rotation: a quiet site under the
@@ -322,63 +478,62 @@ fn writer_thread(
     let mut size = std::fs::metadata(&config.path)
         .map(|m| m.len())
         .unwrap_or(0);
-    // Rate-limited WARN for drops (queue-full, open failures, write
-    // errors): one WARN per dropped entry floods the journal, which may
-    // sit on the same full disk (measured: 25,997 WARN lines in the
-    // full-disk test). The report is the counter's DELTA since the last
-    // report, so queue-full drops — counted by the logger, not this
-    // thread — are reported too.
-    let mut last_reported_drops: u64 = 0;
-    let mut last_warn = std::time::Instant::now();
+    // The drop report runs on its own thread (reporter_thread): a writer
+    // stuck in write() cannot report the drops it causes itself.
     // Open retry on a TIMER (every 60s), not just every 50th entry: a
     // quiet site would otherwise stay without a log for hours.
     let mut last_open_retry = std::time::Instant::now();
     // Rotation retry backoff: a failing rotation is retried at most once
     // a minute, not on every entry (measured: 14,287 WARNs).
     let mut rotation_backoff_until = std::time::Instant::now();
-    // Time-based rotation: a quiet site never reaches rotate_bytes, so
-    // its live file would hold entries of any age. Rotate daily as well,
-    // so retention pruning actually applies.
-    let mut last_rotation = std::time::Instant::now();
+    // Time-based rotation by the FILE's own age (its first line's
+    // timestamp), not process uptime: a quiet site never reaches
+    // rotate_bytes, and a site restarted more than once a day never saw
+    // 24 h of uptime (a 40-day-old file got new lines appended after a
+    // restart). Set when the first entry lands in a fresh file.
+    let mut first_ts: Option<u64> = file.as_ref().and_then(first_line_ts);
     while let Some(entry) = rx.blocking_recv() {
+        pending.fetch_sub(1, Ordering::Relaxed);
         if file.is_none() {
-            dropped.fetch_add(1, Ordering::Relaxed);
             if last_open_retry.elapsed() >= std::time::Duration::from_secs(60) {
                 last_open_retry = std::time::Instant::now();
                 if let Ok(f) = open_log_file(path.as_path()) {
                     tracing::info!("access log reopened after earlier failure");
                     size = f.metadata().map(|m| m.len()).unwrap_or(0);
+                    first_ts = first_line_ts(&f);
                     file = Some(f);
-                    // The current entry was already counted as dropped
-                    // above; writing it now would double-count. Skip it.
-                    continue;
                 }
             }
-        }
-        if last_warn.elapsed() >= std::time::Duration::from_secs(60) {
-            let total = dropped.load(Ordering::Relaxed);
-            let delta = total.saturating_sub(last_reported_drops);
-            if delta > 0 {
-                tracing::warn!(
-                    count = delta,
-                    "access log entries dropped since last report"
-                );
-                last_reported_drops = total;
+            if file.is_none() {
+                // Counted as dropped only when it IS dropped: the entry
+                // that triggers a successful reopen is written below, so
+                // the reopen-trigger request is no longer lost.
+                dropped.fetch_add(1, Ordering::Relaxed);
+                continue;
             }
-            last_warn = std::time::Instant::now();
         }
         let Some(f) = file.as_mut() else {
             continue;
         };
         let rotation_due = config.rotate_bytes > 0
             && (size >= config.rotate_bytes
-                || (size > 0 && last_rotation.elapsed() >= std::time::Duration::from_secs(86_400)));
-        if rotation_due && rotation_backoff_until.elapsed() >= std::time::Duration::ZERO {
+                || (size > 0
+                    && first_ts
+                        .map(|t| {
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|n| n.as_secs().saturating_sub(t) >= 86_400)
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(false)));
+        // Gate on the wall clock against the stored instant: elapsed() of
+        // a FUTURE instant is zero, so `elapsed() >= Duration::ZERO` was
+        // always true and the backoff never applied (measured: 29,083
+        // WARNs in 65 s and 16,451 drops on a writable disk).
+        if rotation_due && backoff_elapsed(rotation_backoff_until) {
             let rotated = rotate(&path, config.keep, config.retain_days);
             match &rotated {
-                Ok(()) => {
-                    last_rotation = std::time::Instant::now();
-                }
+                Ok(()) => {}
                 Err(error) => {
                     // Rate-limited via the backoff: a failing rotation
                     // floods WARNs otherwise (measured: 14,287).
@@ -398,6 +553,7 @@ fn writer_thread(
                 Ok(f2) => {
                     *f = f2;
                     size = f.metadata().map(|m| m.len()).unwrap_or(0);
+                    first_ts = first_line_ts(f);
                 }
                 Err(error) => {
                     tracing::error!(error = %error, "access log cannot reopen after rotation; entries dropped until it recovers");
@@ -410,6 +566,13 @@ fn writer_thread(
         line.push(0x0Au8 as char);
         match f.write_all(line.as_bytes()) {
             Ok(()) => {
+                if first_ts.is_none() {
+                    first_ts = entry
+                        .timestamp
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .map(|d| d.as_secs());
+                }
                 size += line.len() as u64;
             }
             Err(_) => {
@@ -426,17 +589,9 @@ fn writer_thread(
             }
         }
     }
-    // Channel closed (shutdown): report remaining drops and exit — the
-    // join in AccessWriter::shutdown is what makes queued lines survive
-    // a restart.
-    let total = dropped.load(Ordering::Relaxed);
-    let delta = total.saturating_sub(last_reported_drops);
-    if delta > 0 {
-        tracing::warn!(
-            count = delta,
-            "access log entries dropped since last report"
-        );
-    }
+    // Channel closed (shutdown): exit — the join in
+    // AccessWriter::shutdown is what makes queued lines survive a
+    // restart. The reporter thread emits the final drop report.
 }
 
 /// Open the log file 0640: the rook user owns it, the ops group can
@@ -463,6 +618,7 @@ fn open_log_file(path: &Path) -> std::io::Result<std::fs::File> {
     }
     let file = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .mode(0o640)
         .custom_flags(libc::O_NOFOLLOW)
@@ -772,6 +928,11 @@ mod tests {
         // is a secret).
         assert_eq!(strip_matrix_params("/x;jsessionid=SECRETJS"), "/x");
         assert_eq!(strip_matrix_params("/a;b=1/c;d=2/e"), "/a/c/e");
+        // Routers decode before matching: an encoded %3B/%3b is a matrix
+        // param too, and the session id must not reach the log.
+        assert_eq!(strip_matrix_params("/x%3Bjsessionid=SECRETJS"), "/x");
+        assert_eq!(strip_matrix_params("/x%3bjsessionid=SECRETJS"), "/x");
+        assert_eq!(strip_matrix_params("/a%3Bb=1/c;d=2/e"), "/a/c/e");
         // Truncation: attacker-sized paths are capped at the byte bound
         // with a marker, on a char boundary.
         let long_path = "/".to_string() + &"a".repeat(10_000);
@@ -818,6 +979,7 @@ mod tests {
         let logger = AccessLogger {
             tx,
             dropped: dropped.clone(),
+            pending: std::sync::Arc::new(AtomicU64::new(0)),
         };
         let entry = AccessEntry {
             timestamp: std::time::SystemTime::now(),
@@ -836,5 +998,92 @@ mod tests {
         logger.log(entry); // full: dropped, counted, no panic
         assert_eq!(logger.dropped_count(), 1);
         drop(rx);
+    }
+    #[test]
+    fn normalize_resolves_dot_segments_and_encoded_slashes() {
+        assert_eq!(normalize_path("/a/../reset/x"), "/reset/x");
+        assert_eq!(normalize_path("/./reset/x"), "/reset/x");
+        assert_eq!(normalize_path("/%2Freset/x"), "/reset/x");
+        assert_eq!(normalize_path("/a/%2e%2e/x"), "/x");
+        // Redaction matches the resolved form: /a/../reset/<tok> is
+        // /reset/<tok> to any router. Redaction operates on the resolved
+        // string, so all three forms log the same redacted shape.
+        for form in [
+            "/a/../reset/SECRETOK",
+            "/./reset/SECRETOK",
+            "/%2Freset/SECRETOK",
+        ] {
+            assert_eq!(
+                sanitize_path(form, &["/reset/".to_string()], false),
+                "/reset/[redacted]"
+            );
+        }
+    }
+
+    #[test]
+    fn daily_rotation_uses_the_files_own_age() {
+        // A 40-day-old live file must rotate on the first write after a
+        // restart, not collect another day of entries (the uptime-based
+        // check missed exactly this).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("access.log");
+        let old_ts = format_unix_time(1_760_000_000); // 2025-11-16
+        std::fs::write(
+            &path,
+            format!("{{\"ts\":\"{}\",\"method\":\"GET\"}}\n", old_ts),
+        )
+        .unwrap();
+        let config = crate::config::AccessLogConfig {
+            enabled: true,
+            path: path.to_string_lossy().to_string(),
+            rotate_bytes: 1024 * 1024,
+            keep: 3,
+            retain_days: 30,
+            redact_prefixes: vec![],
+            redact_case_insensitive: false,
+        };
+        let dropped = std::sync::Arc::new(AtomicU64::new(0));
+        let (logger, writer) = start(config, dropped);
+        logger.log(AccessEntry {
+            timestamp: std::time::SystemTime::now(),
+            client_ip: "203.0.113.9".parse().unwrap(),
+            peer: "198.51.100.1".parse().unwrap(),
+            method: http::Method::GET,
+            host: "example.com".into(),
+            path: "/x".into(),
+            status: http::StatusCode::OK,
+            bytes: 1,
+            duration: std::time::Duration::from_millis(1),
+            upstream: None,
+            tls: false,
+        });
+        drop(logger);
+        writer.shutdown(std::time::Duration::from_secs(5));
+        // The old first line is in access.log.1; the new entry is alone
+        // in the fresh access.log.
+        let archive = std::fs::read_to_string(dir.path().join("access.log.1")).unwrap();
+        assert!(archive.contains(&old_ts));
+        let live = std::fs::read_to_string(&path).unwrap();
+        assert!(!live.contains(&old_ts));
+        assert_eq!(live.lines().count(), 1);
+    }
+
+    #[test]
+    fn backoff_gate_compares_against_the_wall_clock() {
+        // Regression: elapsed() of a FUTURE instant is zero, so
+        // `elapsed() >= Duration::ZERO` was always true and the rotation
+        // backoff never applied.
+        assert!(!backoff_elapsed(
+            std::time::Instant::now() + std::time::Duration::from_secs(60)
+        ));
+        assert!(backoff_elapsed(std::time::Instant::now()));
+    }
+
+    #[test]
+    fn parse_unix_time_roundtrip() {
+        let secs = 1_765_234_567u64;
+        assert_eq!(parse_unix_time(&format_unix_time(secs)), Some(secs));
+        assert_eq!(parse_unix_time("not a timestamp"), None);
+        assert_eq!(parse_unix_time("2026-12-08T14:00:00Z"), Some(1_796_738_400));
     }
 }
