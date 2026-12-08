@@ -164,11 +164,7 @@ async fn writer_task(
     mut rx: mpsc::Receiver<AccessEntry>,
     dropped: std::sync::Arc<AtomicU64>,
 ) {
-    let mut file = match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&config.path)
-    {
+    let mut file = match open_log_file(Path::new(&config.path)) {
         Ok(f) => f,
         Err(error) => {
             // Disk trouble must never take the proxy down: the writer
@@ -188,15 +184,11 @@ async fn writer_task(
         let mut line = entry.to_json();
         line.push('\n');
         if config.rotate_bytes > 0 && size >= config.rotate_bytes {
-            if let Err(error) = rotate(&path, config.keep) {
+            if let Err(error) = rotate(&path, config.keep, config.retain_days) {
                 tracing::warn!(error = %error, "access log rotation failed");
             }
             size = 0;
-            file = match std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-            {
+            file = match open_log_file(path.as_path()) {
                 Ok(f) => f,
                 Err(error) => {
                     tracing::error!(error = %error, "access log cannot reopen after rotation");
@@ -219,9 +211,30 @@ async fn writer_task(
     }
 }
 
+/// Open the log file 0640: the rook user owns it, the ops group can
+/// read it. umask alone does not guarantee that.
+#[cfg(unix)]
+fn open_log_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o640)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_log_file(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+}
+
 /// Rotate `path` → `path.1`, shifting `path.1` → `path.2` … up to `keep`
 /// files; the oldest is discarded.
-fn rotate(path: &Path, keep: u32) -> std::io::Result<()> {
+fn rotate(path: &Path, keep: u32, retain_days: u32) -> std::io::Result<()> {
+    prune_old(path, keep, retain_days);
     if keep == 0 {
         std::fs::remove_file(path)?;
         return Ok(());
@@ -241,6 +254,26 @@ fn numbered(path: &Path, n: u32) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(format!(".{}", n));
     PathBuf::from(name)
+}
+
+/// Retention: delete rotated files older than `retain_days` (0 = keep
+/// them all). The audit trail must not outlive its retention policy.
+fn prune_old(path: &Path, keep: u32, retain_days: u32) {
+    if retain_days == 0 {
+        return;
+    }
+    let cutoff = std::time::SystemTime::now()
+        - std::time::Duration::from_secs(u64::from(retain_days) * 86_400);
+    for n in 1..=(keep + 1) {
+        let f = numbered(path, n);
+        if let Ok(meta) = std::fs::metadata(&f) {
+            if let Ok(mtime) = meta.modified() {
+                if mtime < cutoff {
+                    let _ = std::fs::remove_file(&f);
+                }
+            }
+        }
+    }
 }
 
 /// Assemble an entry from a completed request/response pair.
@@ -336,7 +369,7 @@ mod tests {
         let path = dir.path().join("access.log");
         std::fs::write(&path, "current").unwrap();
         std::fs::write(numbered(&path, 1), "older").unwrap();
-        rotate(&path, 3).unwrap();
+        rotate(&path, 3, 0).unwrap();
         assert_eq!(
             std::fs::read_to_string(numbered(&path, 1)).unwrap(),
             "current"

@@ -49,6 +49,9 @@ pub struct AccessLogConfig {
     pub rotate_bytes: u64,
     /// Numbered files kept after rotation (0 = truncate on rotate).
     pub keep: u32,
+    /// Days a rotated file is kept before pruning (0 = keep forever).
+    /// Default 30, so the audit trail matches the retention policy.
+    pub retain_days: u32,
 }
 
 impl Default for AccessLogConfig {
@@ -58,6 +61,7 @@ impl Default for AccessLogConfig {
             path: String::new(),
             rotate_bytes: 100 * 1024 * 1024,
             keep: 5,
+            retain_days: 30,
         }
     }
 }
@@ -382,6 +386,7 @@ struct RawAccessLogConfig {
     path: String,
     rotate_bytes: u64,
     keep: u32,
+    retain_days: u32,
 }
 
 impl Default for RawAccessLogConfig {
@@ -392,6 +397,7 @@ impl Default for RawAccessLogConfig {
             path: d.path,
             rotate_bytes: d.rotate_bytes,
             keep: d.keep,
+            retain_days: d.retain_days,
         }
     }
 }
@@ -408,6 +414,7 @@ impl TryFrom<RawAccessLogConfig> for AccessLogConfig {
             path: raw.path,
             rotate_bytes: raw.rotate_bytes,
             keep: raw.keep,
+            retain_days: raw.retain_days,
         })
     }
 }
