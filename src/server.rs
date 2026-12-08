@@ -68,7 +68,7 @@ pub async fn run(config: Config) -> Result<()> {
         // pin a runtime worker). Parking its handle in a blocking task
         // joins it on shutdown, so queued lines flush instead of dropping.
         tokio::task::spawn_blocking(move || {
-            writer.shutdown();
+            writer.shutdown(std::time::Duration::from_secs(5));
         });
         Some(logger)
     } else {

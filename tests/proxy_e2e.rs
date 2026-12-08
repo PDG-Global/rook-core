@@ -4459,7 +4459,7 @@ async fn access_log_records_requests_and_never_fails_them() {
         config.access_log.clone(),
         std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
     );
-    tokio::task::spawn_blocking(move || writer.shutdown());
+    tokio::task::spawn_blocking(move || writer.shutdown(std::time::Duration::from_secs(5)));
     let state = AppState::new(
         config.clone(),
         Some(logger),
@@ -4494,7 +4494,7 @@ async fn access_log_records_requests_and_never_fails_them() {
         config2.access_log.clone(),
         std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
     );
-    tokio::task::spawn_blocking(move || writer2.shutdown());
+    tokio::task::spawn_blocking(move || writer2.shutdown(std::time::Duration::from_secs(5)));
     let state2 = AppState::new(
         config2,
         Some(logger2),

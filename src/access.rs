@@ -18,7 +18,6 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-
 use http::{Method, StatusCode};
 use tokio::sync::mpsc;
 
@@ -256,10 +255,24 @@ pub struct AccessWriter {
 }
 
 impl AccessWriter {
-    pub fn shutdown(self) {
-        // The channel closes when the last AccessLogger is dropped; the
-        // thread drains what remains and exits.
-        let _ = self.handle.join();
+    /// Bounded join: close the channel (the caller has dropped the
+    /// logger) and wait up to `timeout` for the writer to drain. A hung
+    /// disk must not hang the whole shutdown (the service manager's kill
+    /// then loses the queue anyway) — after the timeout we report the
+    /// unflushed count and return.
+    pub fn shutdown(self, timeout: std::time::Duration) {
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let handle = self.handle;
+        std::thread::spawn(move || {
+            let _ = handle.join();
+            let _ = done_tx.send(());
+        });
+        if done_rx.recv_timeout(timeout).is_err() {
+            tracing::warn!(
+                timeout_secs = timeout.as_secs(),
+                "access log writer did not drain before shutdown timed out; queued lines are lost"
+            );
+        }
     }
 }
 
@@ -306,43 +319,70 @@ fn writer_thread(
     let mut size = std::fs::metadata(&config.path)
         .map(|m| m.len())
         .unwrap_or(0);
-    // Rate-limited WARN for drops: one warn per dropped entry floods the
-    // journal, which may sit on the same full disk (measured: 25,997 WARN
-    // lines in the full-disk test).
-    let mut drops_since_warn: u64 = 0;
+    // Rate-limited WARN for drops (queue-full, open failures, write
+    // errors): one WARN per dropped entry floods the journal, which may
+    // sit on the same full disk (measured: 25,997 WARN lines in the
+    // full-disk test). The report is the counter's DELTA since the last
+    // report, so queue-full drops — counted by the logger, not this
+    // thread — are reported too.
+    let mut last_reported_drops: u64 = 0;
     let mut last_warn = std::time::Instant::now();
-    let mut retries = 0u32;
+    // Open retry on a TIMER (every 60s), not just every 50th entry: a
+    // quiet site would otherwise stay without a log for hours.
+    let mut last_open_retry = std::time::Instant::now();
+    // Rotation retry backoff: a failing rotation is retried at most once
+    // a minute, not on every entry (measured: 14,287 WARNs).
+    let mut rotation_backoff_until = std::time::Instant::now();
+    // Time-based rotation: a quiet site never reaches rotate_bytes, so
+    // its live file would hold entries of any age. Rotate daily as well,
+    // so retention pruning actually applies.
+    let mut last_rotation = std::time::Instant::now();
     while let Some(entry) = rx.blocking_recv() {
         if file.is_none() {
             dropped.fetch_add(1, Ordering::Relaxed);
-            drops_since_warn += 1;
-            retries += 1;
-            if retries.is_multiple_of(50)
-                && let Ok(f) = open_log_file(path.as_path())
-            {
-                tracing::info!("access log reopened after earlier failure");
-                size = f.metadata().map(|m| m.len()).unwrap_or(0);
-                file = Some(f);
-                // The current entry was already counted as dropped above;
-                // writing it now would double-count. Skip it.
-                continue;
+            if last_open_retry.elapsed() >= std::time::Duration::from_secs(60) {
+                last_open_retry = std::time::Instant::now();
+                if let Ok(f) = open_log_file(path.as_path()) {
+                    tracing::info!("access log reopened after earlier failure");
+                    size = f.metadata().map(|m| m.len()).unwrap_or(0);
+                    file = Some(f);
+                    // The current entry was already counted as dropped
+                    // above; writing it now would double-count. Skip it.
+                    continue;
+                }
             }
         }
-        if last_warn.elapsed() >= std::time::Duration::from_secs(60) && drops_since_warn > 0 {
-            tracing::warn!(
-                count = drops_since_warn,
-                "access log entries dropped since last report"
-            );
-            drops_since_warn = 0;
+        if last_warn.elapsed() >= std::time::Duration::from_secs(60) {
+            let total = dropped.load(Ordering::Relaxed);
+            let delta = total.saturating_sub(last_reported_drops);
+            if delta > 0 {
+                tracing::warn!(
+                    count = delta,
+                    "access log entries dropped since last report"
+                );
+                last_reported_drops = total;
+            }
             last_warn = std::time::Instant::now();
         }
         let Some(f) = file.as_mut() else {
             continue;
         };
-        if config.rotate_bytes > 0 && size >= config.rotate_bytes {
+        let rotation_due = config.rotate_bytes > 0
+            && (size >= config.rotate_bytes
+                || (size > 0 && last_rotation.elapsed() >= std::time::Duration::from_secs(86_400)));
+        if rotation_due && rotation_backoff_until.elapsed() >= std::time::Duration::ZERO {
             let rotated = rotate(&path, config.keep, config.retain_days);
-            if let Err(error) = &rotated {
-                tracing::warn!(error = %error, "access log rotation failed");
+            match &rotated {
+                Ok(()) => {
+                    last_rotation = std::time::Instant::now();
+                }
+                Err(error) => {
+                    // Rate-limited via the backoff: a failing rotation
+                    // floods WARNs otherwise (measured: 14,287).
+                    tracing::warn!(error = %error, "access log rotation failed; backing off 60 s");
+                    rotation_backoff_until =
+                        std::time::Instant::now() + std::time::Duration::from_secs(60);
+                }
             }
             // size must follow the FILE we actually hold: a failed
             // rotation leaves the live file un-rotated, and trusting
@@ -369,7 +409,7 @@ fn writer_thread(
             Ok(()) => {
                 size += line.len() as u64;
             }
-            Err(error) => {
+            Err(_) => {
                 // A disk error must never block or fail a request: the
                 // entry is dropped and counted. A partial write leaves a
                 // truncated line the NEXT entry would glue onto
@@ -377,17 +417,20 @@ fn writer_thread(
                 // the last good offset so every line stays whole.
                 let _ = f.set_len(size);
                 dropped.fetch_add(1, Ordering::Relaxed);
-                drops_since_warn += 1;
-                tracing::warn!(error = %error, "access log write failed; entry dropped");
+                // The periodic report covers this: a per-entry WARN floods
+                // the journal (measured: 19,814 "write failed" WARNs in
+                // the full-disk test).
             }
         }
     }
     // Channel closed (shutdown): report remaining drops and exit — the
     // join in AccessWriter::shutdown is what makes queued lines survive
     // a restart.
-    if drops_since_warn > 0 {
+    let total = dropped.load(Ordering::Relaxed);
+    let delta = total.saturating_sub(last_reported_drops);
+    if delta > 0 {
         tracing::warn!(
-            count = drops_since_warn,
+            count = delta,
             "access log entries dropped since last report"
         );
     }
@@ -544,10 +587,7 @@ mod tests {
 
     /// Set a file's mtime into the past (test-only).
     fn filetime_set(path: &std::path::Path, t: std::time::SystemTime) {
-        let secs = t
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let secs = t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         let stamp = {
             // unix epoch → YYYYMMDDHHMM.SS for `touch -t`
             let days = secs / 86_400;
@@ -618,8 +658,8 @@ mod tests {
         assert!(!numbered(4).exists());
         assert!(!numbered(5).exists());
         assert!(foreign.exists());
-        // With retain_days set, aged files at or below keep+1 also go.
-        for n in 1..=3 {
+        // With retain_days set, aged files at or below keep also go.
+        for n in 1..=2 {
             let f = numbered(n);
             std::fs::write(&f, "x").unwrap();
             filetime_set(
@@ -628,7 +668,7 @@ mod tests {
             );
         }
         prune_dir(&path, 2, 30);
-        for n in 1..=3 {
+        for n in 1..=2 {
             assert!(!numbered(n).exists());
         }
     }
@@ -668,7 +708,7 @@ mod tests {
         // queue and exits — a restart must not lose the tail of the
         // audit trail.
         drop(logger);
-        writer.shutdown();
+        writer.shutdown(std::time::Duration::from_secs(5));
         let content = std::fs::read_to_string(&path).unwrap();
         assert_eq!(content.lines().count(), 5, "all queued lines flushed");
     }

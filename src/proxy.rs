@@ -964,12 +964,15 @@ impl AppState {
         // audit needs.
         let access_started = std::time::Instant::now();
         let access_method = request.method().clone();
+        // HTTP/2 has no Host header — its :authority is surfaced through
+        // the URI authority. The userinfo strip happens in log_access.
         let access_host = request
             .headers()
             .get(http::header::HOST)
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
+            .map(str::to_string)
+            .or_else(|| request.uri().authority().map(|a| a.as_str().to_string()))
+            .unwrap_or_default();
         let access_path = request
             .uri()
             .path_and_query()
