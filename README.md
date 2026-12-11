@@ -2,7 +2,7 @@
 
 Rook is a security-first Rust HTTP reverse proxy and load balancer. The daemon and crate are named `rookd`.
 
-**Status:** Phase 2 development. This build supports HTTP/1.1 plaintext, HTTP/1.1 and HTTP/2 over TLS, supplied certificates with hot reload, and ACME HTTP-01 issuance and renewal. ACME has not yet been validated against a public Let's Encrypt endpoint. Do not deploy this build in production.
+**Status:** Phase 2 development. This build supports HTTP/1.1 plaintext, HTTP/1.1 and HTTP/2 over TLS, supplied certificates with hot reload, and ACME HTTP-01 issuance and renewal. ACME issuance has been validated against the Let's Encrypt production endpoint (a smoke certificate was issued for a disposable domain in November 2026); ACME renewal has not yet been exercised. Do not deploy this build in production.
 
 ## Build and verify
 
@@ -150,6 +150,7 @@ Unknown fields are rejected. Durations are integer seconds and all limits/timeou
 - `routes`: at least one `[[sites.routes]]` block; required unless `root` is set. Longest matching path prefix wins.
 - `root`: optional absolute directory path. When set, the site serves static files from that directory instead of proxying; `routes` must then be empty. GET and HEAD only; `index.html` is served for directories; there is no directory listing. Every path segment is re-validated at the file layer (no dot segments, dotfiles, `~`/`.bak` leftovers, or stray `%`/`\`/control bytes), and the resolved path is canonicalized and required to stay under the root, so symlinks cannot escape it. Files larger than 4 MiB are refused. Content types come from a closed extension set with `X-Content-Type-Options: nosniff`; unknown extensions are `application/octet-stream`.
 - `tls_cert`, `tls_key`: optional supplied certificate chain and private key paths. They must be provided as a pair.
+- `require_client_certificate`, `client_ca_file`: optional mTLS for the site's hosts. When set, every TLS connection to the hosts must present a client certificate signed by a CA in `client_ca_file` (PEM, one or more roots) or the handshake is refused before any request is processed — for example an origin behind an edge proxy that presents a client certificate. The CA file is re-read whenever the certificates reload, so rotating the CA does not need a restart. Configuring `client_ca_file` without the flag (or the flag without `https_listen`) is rejected by `--check`.
 - `[sites.acme]`: optional ACME configuration. With HTTPS enabled, each site needs supplied files, ACME, or both. With HTTPS disabled, neither may be configured.
 
 ### `[[sites.routes]]`

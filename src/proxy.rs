@@ -672,6 +672,16 @@ pub enum RequestScheme {
 #[derive(Clone)]
 pub struct TlsServerName(pub String);
 
+/// Set when the TLS handshake for this connection completed with a
+/// site's client-auth server configuration (a client certificate was
+/// requested and verified) and carries the server name it was verified
+/// for. Requests for a site that requires client certificates must
+/// carry this extension for the site's host: it is the only proof the
+/// certificate was verified, because TLS does not re-run the check per
+/// request.
+#[derive(Clone)]
+pub struct ClientCertVerified(pub String);
+
 /// Marks a response as proxied to this upstream, for the access log.
 #[derive(Clone, Debug)]
 pub struct ProxiedUpstream(pub String);
@@ -737,6 +747,9 @@ struct Site {
     /// set (config guarantees root and routes are mutually exclusive).
     root: Option<std::path::PathBuf>,
     redirect_https: bool,
+    /// The site's hosts require a client certificate (config also
+    /// guarantees a `client_ca_file` and `https_listen` then).
+    require_client_certificate: bool,
     /// The site's strike rules; `None` when the site leaves them
     /// disabled.
     strikes: Option<crate::strike::StrikeTracker>,
@@ -883,6 +896,7 @@ impl AppState {
                 routes,
                 root: site_config.root.clone(),
                 redirect_https: config.server.https_listen.is_some(),
+                require_client_certificate: site_config.require_client_certificate,
                 strikes,
                 trap_paths: site_config.strikes.trap_paths.iter().cloned().collect(),
                 preserve_upstream: site_config
@@ -1202,6 +1216,7 @@ impl AppState {
             return Err(ProxyError::MisdirectedRequest);
         }
         let site = self.sites.get(&host.name).ok_or(ProxyError::UnknownHost)?;
+
         if let Some(tracker) = &site.strikes
             && tracker.is_banned(client_ip)
         {
@@ -1220,6 +1235,30 @@ impl AppState {
             && let Some(authorization) = self.acme_challenges.get(&host.name, token)
         {
             return Ok(text_response(StatusCode::OK, authorization));
+        }
+        // A site that requires client certificates may only be served
+        // when this connection's handshake verified one for this host.
+        // That fails for a connection without a server name (the
+        // default config never requests a certificate, so even a client
+        // that presents one unrequested has no proof), for a connection
+        // whose server name is another host, and for plain HTTP — none
+        // of them may reach the redirect, static-root, proxy or
+        // WebSocket paths. The ACME HTTP-01 challenge check above stays
+        // reachable without one, or renewal would break.
+        if site.require_client_certificate
+            && !request
+                .extensions()
+                .get::<ClientCertVerified>()
+                .is_some_and(|verified| {
+                    verified
+                        .0
+                        .strip_suffix('.')
+                        .unwrap_or(&verified.0)
+                        .to_ascii_lowercase()
+                        == host.name
+                })
+        {
+            return Err(ProxyError::MisdirectedRequest);
         }
         if site.redirect_https
             && !request

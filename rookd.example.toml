@@ -45,6 +45,13 @@ cloudflare_ranges = []
 
 [[sites]]
 hosts = ["example.com"]
+# Require client certificates for every TLS connection to this site's
+# hosts (for example behind an edge proxy that presents a client
+# certificate). `client_ca_file` holds the CA (or CAs) that sign
+# accepted client certificates, in PEM form; it is re-read whenever
+# the certificates reload, so rotating the CA does not need a restart.
+# require_client_certificate = true
+# client_ca_file = "/usr/local/etc/rook/client-ca.pem"
 # Upstream response headers that would normally be stripped because
 # they disclose the backend ("server", "x-powered-by"). List one here
 # only when the app legitimately surfaces its own. Default: strip all.

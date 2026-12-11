@@ -10,12 +10,13 @@ use hyper_util::{
     server::conn::auto::Builder as AutoBuilder,
 };
 use rustls::ServerConfig;
+use rustls::server::Acceptor as TlsClientHelloAcceptor;
 use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinSet,
     time::{interval, sleep, timeout},
 };
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::LazyConfigAcceptor;
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -24,7 +25,7 @@ use crate::{
     config::Config,
     framing::FramingGuardIo,
     io::WriteTimeoutIo,
-    proxy::{AppState, ConnectionLease, RequestScheme, TlsServerName},
+    proxy::{AppState, ClientCertVerified, ConnectionLease, RequestScheme, TlsServerName},
 };
 
 pub fn validate_local(config: &Config) -> Result<()> {
@@ -79,6 +80,7 @@ pub async fn run(config: Config) -> Result<()> {
         Some(_) => {
             let certificates = CertificateStore::load(&config.sites)?;
             let server_config = certificates.server_config(config.server.allow_tls12)?;
+            certificates.init_client_configs(config.server.allow_tls12)?;
             Some((certificates, server_config))
         }
         None => None,
@@ -405,7 +407,6 @@ async fn run_https(
     let listener = TcpListener::bind(listen)
         .await
         .with_context(|| format!("could not bind {listen}"))?;
-    let acceptor = TlsAcceptor::from(server_config);
     info!(%listen, "Rook HTTPS is listening");
 
     let shutdown = shutdown_signal();
@@ -444,7 +445,7 @@ async fn run_https(
                 spawn_https_connection(
                     &mut connections,
                     &state,
-                    acceptor.clone(),
+                    (server_config.clone(), certificates.clone()),
                     stream,
                     peer,
                     permit,
@@ -467,7 +468,7 @@ async fn run_https(
 fn spawn_https_connection(
     connections: &mut JoinSet<()>,
     state: &Arc<AppState>,
-    acceptor: TlsAcceptor,
+    tls: (Arc<ServerConfig>, Arc<CertificateStore>),
     stream: TcpStream,
     peer: std::net::SocketAddr,
     permit: crate::limit::ConnectionPermit,
@@ -488,8 +489,17 @@ fn spawn_https_connection(
             debug!(%peer, "HTTPS connection closed before its first byte");
             return;
         }
-        let stream = match timeout(header_read_timeout, acceptor.accept(stream)).await {
-            Ok(Ok(stream)) => stream,
+        // Read the ClientHello first: sites that require a client
+        // certificate need a different TLS configuration (a verifier of
+        // the site's CA file), chosen by server name before the
+        // handshake completes.
+        let accepted = match timeout(
+            header_read_timeout,
+            LazyConfigAcceptor::new(TlsClientHelloAcceptor::default(), stream),
+        )
+        .await
+        {
+            Ok(Ok(accepted)) => accepted,
             Ok(Err(error)) => {
                 debug!(%peer, error = %error, "TLS handshake failed");
                 connection_state.metrics.tls_handshake_failed();
@@ -506,6 +516,43 @@ fn spawn_https_connection(
                 return;
             }
         };
+        let (default_config, certificates) = &tls;
+        let server_name_for_config = accepted.client_hello().server_name().map(ToOwned::to_owned);
+        let auth_config = server_name_for_config
+            .as_deref()
+            .and_then(|name| certificates.client_auth_config(name));
+        let client_auth_chosen = auth_config.is_some();
+        let server_config = auth_config.unwrap_or_else(|| default_config.clone());
+        let stream = match timeout(header_read_timeout, accepted.into_stream(server_config)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                debug!(%peer, error = %error, "TLS handshake failed");
+                connection_state.metrics.tls_handshake_failed();
+                strikes.strike(peer.ip(), crate::strike::StrikeReason::FailedHandshake);
+                return;
+            }
+            Err(_) => {
+                debug!(%peer, "TLS handshake timed out");
+                connection_state.metrics.tls_handshake_failed();
+                strikes.strike(peer.ip(), crate::strike::StrikeReason::FailedHandshake);
+                return;
+            }
+        };
+        // Proof for the request layer, taken from what the handshake
+        // ACTUALLY verified: a client certificate is present on this
+        // connection and a client-auth configuration was chosen for the
+        // server name. Never set from the configuration choice alone.
+        let client_cert_verified = if client_auth_chosen
+            && stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .is_some_and(|certificates| !certificates.is_empty())
+        {
+            server_name_for_config.clone()
+        } else {
+            None
+        };
         let server_name = stream.get_ref().1.server_name().map(ToOwned::to_owned);
         let http2 = stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
         let mut io = FramingGuardIo::new(
@@ -519,6 +566,7 @@ fn spawn_https_connection(
         let io = Box::pin(io);
         let activity = ConnectionActivity::default();
         let service_activity = activity.clone();
+        let service_client_cert_verified = client_cert_verified.clone();
         let service = service_fn(move |mut request| {
             request
                 .extensions_mut()
@@ -529,6 +577,11 @@ fn spawn_https_connection(
                 request
                     .extensions_mut()
                     .insert(TlsServerName(server_name.clone()));
+            }
+            if let Some(verified) = &service_client_cert_verified {
+                request
+                    .extensions_mut()
+                    .insert(ClientCertVerified(verified.clone()));
             }
             let framing_control = framing_control.clone();
             let service_state = Arc::clone(&service_state);
