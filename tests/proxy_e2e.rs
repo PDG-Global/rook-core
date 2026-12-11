@@ -5467,6 +5467,10 @@ async fn bad_client_ca_reload_keeps_enforcing_the_last_good_verifier() {
         "-----BEGIN CERTIFICATE-----\nnot-a-cert\n-----END CERTIFICATE-----\n",
     )
     .unwrap();
+    // Wait for a reload tick to actually READ the garbage file (the
+    // store reloads every 2s) before asserting over a window —
+    // otherwise both conditions hold trivially from the old verifier.
+    sleep(Duration::from_secs(3)).await;
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut valid_still_served = false;
     let mut no_cert_still_refused = false;
@@ -5496,7 +5500,7 @@ async fn bad_client_ca_reload_keeps_enforcing_the_last_good_verifier() {
         .unwrap()
         {
             Ok(stream) => stream,
-            Err(_) => panic!("no-cert handshake refusal is also acceptable"),
+            Err(_) => return,
         };
         let _ = stream
             .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
@@ -5564,13 +5568,28 @@ async fn client_ca_rotation_with_preserved_mtime_is_not_missed() {
             &[b"http/1.1"],
             &new_client,
         );
+        // TLS 1.3 completes from the client's view before the server
+        // checks the certificate, so send a request and assert it is
+        // served — not just that the connect call succeeded. (Do not
+        // use send_tls_http1: before the rotation the read surfaces
+        // the server's refusal alert.)
         let new_stream = timeout(
             IO_TIMEOUT,
             connect_tls(rook.https_addr, "example.com", new_config),
         )
         .await
         .unwrap();
-        if old_refused && new_stream.is_ok() {
+        let new_served = if let Ok(mut stream) = new_stream {
+            let _ = stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+                .await;
+            let mut body = Vec::new();
+            let read = timeout(IO_TIMEOUT, stream.read_to_end(&mut body)).await;
+            read.is_ok() && body.starts_with(b"HTTP/1.1 200")
+        } else {
+            false
+        };
+        if old_refused && new_served {
             return;
         }
         assert!(

@@ -193,12 +193,12 @@ impl CertificateErrorState {
         true
     }
 
-    fn clear(&self) {
+    fn clear(&self) -> bool {
         let mut last_error = match self.0.lock() {
             Ok(last_error) => last_error,
             Err(poisoned) => poisoned.into_inner(),
         };
-        last_error.take();
+        last_error.take().is_some()
     }
 }
 
@@ -225,6 +225,8 @@ struct ClientCertSource {
     /// Contents, not mtime: a rewrite that preserves the modification
     /// time (cp -p, rsync -t, touch -r) must still be picked up.
     ca_file_stamp: Mutex<Option<Vec<u8>>>,
+    /// Warn once per distinct reload error, INFO on recovery.
+    error_state: CertificateErrorState,
 }
 
 #[derive(Debug)]
@@ -343,6 +345,7 @@ impl CertificateStore {
                 site: site_index,
                 hosts: site.hosts.iter().map(|h| normalize_host(h)).collect(),
                 ca_file_stamp: Mutex::new(ca_file_stamp(&path)),
+                error_state: CertificateErrorState::default(),
                 path,
             });
         }
@@ -485,14 +488,22 @@ impl CertificateStore {
                         Err(poisoned) => poisoned.into_inner(),
                     };
                     *last = stamp;
+                    if source.error_state.clear() {
+                        info!(
+                            site = source.site,
+                            "client CA file recovered; using the reloaded verifier"
+                        );
+                    }
                     info!(site = source.site, "client CA file reloaded");
                 }
                 Err(error) => {
-                    warn!(
-                        site = source.site,
-                        %error,
-                        "client CA file reload failed; keeping the last valid configuration"
-                    );
+                    if source.error_state.note(error.to_string()) {
+                        warn!(
+                            site = source.site,
+                            %error,
+                            "client CA file reload failed; keeping the last valid configuration"
+                        );
+                    }
                 }
             }
         }
