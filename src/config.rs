@@ -159,6 +159,15 @@ pub struct SiteConfig {
     pub root: Option<PathBuf>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    /// PEM file with the CA (or CAs) that sign accepted client
+    /// certificates. Set together with `require_client_certificate`.
+    pub client_ca_file: Option<PathBuf>,
+    /// Require a client certificate signed by a CA in
+    /// `client_ca_file`: the TLS handshake refuses connections without
+    /// one (or with a certificate from another CA, or expired) before
+    /// any HTTP request is read. When false the file is unused and
+    /// behaviour is unchanged.
+    pub require_client_certificate: bool,
     pub routes: Vec<RouteConfig>,
     pub strikes: StrikeRulesConfig,
     /// Upstream response headers that may keep their disclosure value
@@ -556,6 +565,8 @@ struct RawSiteConfig {
     root: Option<String>,
     tls_cert: Option<String>,
     tls_key: Option<String>,
+    client_ca_file: Option<String>,
+    require_client_certificate: bool,
     routes: Vec<RawRouteConfig>,
     strikes: Option<RawStrikeRulesConfig>,
     preserve_upstream_headers: Vec<String>,
@@ -991,6 +1002,28 @@ fn parse_site(
         }
         _ => {}
     }
+    let client_ca_file = parse_tls_path(
+        raw.client_ca_file.as_deref(),
+        &format!("sites[{site_index}].client_ca_file"),
+    )?;
+    if raw.require_client_certificate && client_ca_file.is_none() {
+        return Err(validation(
+            format!("sites[{site_index}].client_ca_file"),
+            "is required when require_client_certificate is set",
+        ));
+    }
+    if !raw.require_client_certificate && client_ca_file.is_some() {
+        return Err(validation(
+            format!("sites[{site_index}].client_ca_file"),
+            "has no effect without require_client_certificate",
+        ));
+    }
+    if raw.require_client_certificate && server.https_listen.is_none() {
+        return Err(validation(
+            format!("sites[{site_index}].require_client_certificate"),
+            "client-certificate verification requires server.https_listen to be set",
+        ));
+    }
     if server.https_listen.is_some() && tls_cert.is_none() && acme.is_none() {
         return Err(validation(
             format!("sites[{site_index}].tls_cert"),
@@ -1119,6 +1152,8 @@ fn parse_site(
         root,
         tls_cert,
         tls_key,
+        client_ca_file,
+        require_client_certificate: raw.require_client_certificate,
         routes,
         strikes,
         preserve_upstream_headers,
@@ -2301,5 +2336,61 @@ upstreams = ["http://127.0.0.1"]
             config_with_upstream("http://127.0.0.1")
         );
         assert!(Config::parse(&portless).is_err());
+    }
+
+    fn config_with_client_auth(settings: &str, https: bool) -> String {
+        let https_listen = if https {
+            "[server]\nhttps_listen = '127.0.0.1:8443'\n"
+        } else {
+            ""
+        };
+        format!(
+            "{https_listen}[[sites]]\nhosts = ['example.com']\ntls_cert = '/etc/rookd/cert.pem'\ntls_key = '/etc/rookd/key.pem'\n{settings}\n[[sites.routes]]\nprefix = '/'\nupstreams = ['http://127.0.0.1:8080']\n"
+        )
+    }
+
+    #[test]
+    fn require_client_certificate_needs_a_ca_file() {
+        let error = Config::parse(&config_with_client_auth(
+            "require_client_certificate = true",
+            true,
+        ))
+        .unwrap_err();
+        assert!(error.to_string().contains("client_ca_file"));
+    }
+
+    #[test]
+    fn client_ca_file_needs_the_require_flag() {
+        let error = Config::parse(&config_with_client_auth(
+            "client_ca_file = '/etc/rookd/ca.pem'",
+            true,
+        ))
+        .unwrap_err();
+        assert!(error.to_string().contains("require_client_certificate"));
+    }
+
+    #[test]
+    fn require_client_certificate_needs_an_https_listener() {
+        let error = Config::parse(&config_with_client_auth(
+            "require_client_certificate = true\nclient_ca_file = '/etc/rookd/ca.pem'",
+            false,
+        ))
+        .unwrap_err();
+        assert!(error.to_string().contains("https_listen"));
+    }
+
+    #[test]
+    fn client_certificate_config_parses_when_complete() {
+        let config = Config::parse(&config_with_client_auth(
+            "require_client_certificate = true\nclient_ca_file = '/etc/rookd/ca.pem'",
+            true,
+        ))
+        .unwrap();
+        let site = &config.sites[0];
+        assert!(site.require_client_certificate);
+        assert_eq!(
+            site.client_ca_file.as_deref(),
+            Some(std::path::Path::new("/etc/rookd/ca.pem"))
+        );
     }
 }

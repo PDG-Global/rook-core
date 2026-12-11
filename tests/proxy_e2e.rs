@@ -23,7 +23,7 @@ use rookd::{
 };
 use rustls::{
     ClientConfig, RootCertStore,
-    pki_types::{CertificateDer, pem::PemObject},
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -503,13 +503,22 @@ async fn spawn_https_rook(
     certificate: &TestCertificate,
     server_settings: &str,
 ) -> HttpsRook {
+    spawn_https_rook_site(upstream, certificate, server_settings, "").await
+}
+
+async fn spawn_https_rook_site(
+    upstream: SocketAddr,
+    certificate: &TestCertificate,
+    server_settings: &str,
+    site_settings: &str,
+) -> HttpsRook {
     let http_addr = free_addr().await;
     let https_addr = free_addr().await;
     let settings = format!("https_listen = \"{https_addr}\"\n{server_settings}");
-    let input = rook_config(http_addr, &[upstream], &settings, "").replace(
+    let input = rook_config_site(http_addr, &[upstream], &settings, "", "").replace(
         "hosts = [\"example.com\"]",
         &format!(
-            "hosts = [\"example.com\"]\ntls_cert = \"{}\"\ntls_key = \"{}\"",
+            "hosts = [\"example.com\"]\ntls_cert = \"{}\"\ntls_key = \"{}\"\n{site_settings}",
             certificate.cert_path.display(),
             certificate.key_path.display()
         ),
@@ -4511,4 +4520,413 @@ async fn access_log_records_requests_and_never_fails_them() {
         "{}",
         response2.status
     );
+}
+
+/// A test CA that signs client certificates; its certificate file is
+/// the site's `client_ca_file`.
+struct TestClientCa {
+    _directory: tempfile::TempDir,
+    cert_path: std::path::PathBuf,
+    key_path: std::path::PathBuf,
+}
+
+impl TestClientCa {
+    fn generate() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let cert_path = directory.path().join("ca.pem");
+        let key_path = directory.path().join("ca.key");
+        let output = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-sha256",
+                "-days",
+                "1",
+                "-nodes",
+                "-subj",
+                "/CN=rook-test-ca",
+            ])
+            .arg("-addext")
+            .arg("basicConstraints=critical,CA:TRUE")
+            .arg("-keyout")
+            .arg(&key_path)
+            .arg("-out")
+            .arg(&cert_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "openssl CA failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Self {
+            _directory: directory,
+            cert_path,
+            key_path,
+        }
+    }
+
+    fn issue(&self, host: &str) -> TestCertificate {
+        let csr = self.csr(host);
+        let cert_path = self._directory.path().join(format!("{host}.pem"));
+        let key_path = self._directory.path().join(format!("{host}.key"));
+        std::fs::rename(self._directory.path().join("req.key"), &key_path).unwrap();
+        let extensions = self._directory.path().join(format!("{host}.ext"));
+        std::fs::write(
+            &extensions,
+            format!(
+                "subjectAltName=DNS:{host}\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=clientAuth\n"
+            ),
+        )
+        .unwrap();
+        let output = std::process::Command::new("openssl")
+            .args(["x509", "-req", "-in"])
+            .arg(&csr)
+            .arg("-CA")
+            .arg(&self.cert_path)
+            .arg("-CAkey")
+            .arg(&self.key_path)
+            .arg("-CAcreateserial")
+            .args(["-days", "1", "-sha256", "-extfile"])
+            .arg(&extensions)
+            .arg("-out")
+            .arg(&cert_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "openssl signing failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        self.finish(cert_path, key_path)
+    }
+
+    fn issue_expired(&self, host: &str) -> TestCertificate {
+        let csr = self.csr(host);
+        let cert_path = self._directory.path().join(format!("expired-{host}.pem"));
+        let key_path = self._directory.path().join(format!("expired-{host}.key"));
+        std::fs::rename(self._directory.path().join("req.key"), &key_path).unwrap();
+        let new_certs = self._directory.path().join(format!("newcerts-{host}"));
+        std::fs::create_dir(&new_certs).unwrap();
+        let index = self._directory.path().join(format!("index-{host}.txt"));
+        let serial = self._directory.path().join(format!("serial-{host}.txt"));
+        std::fs::write(&index, "").unwrap();
+        std::fs::write(&serial, "01\n").unwrap();
+        let ca_config = self._directory.path().join(format!("ca-{host}.cnf"));
+        std::fs::write(
+            &ca_config,
+            format!(
+                "[ ca ]\ndefault_ca = testca\n[ testca ]\ndatabase = {}\nnew_certs_dir = {}\nserial = {}\ndefault_md = sha256\ncopy_extensions = copy\npolicy = policy\n[ policy ]\ncommonName = supplied\n",
+                index.display(),
+                new_certs.display(),
+                serial.display()
+            ),
+        )
+        .unwrap();
+        let output = std::process::Command::new("openssl")
+            .args(["ca", "-cert"])
+            .arg(&self.cert_path)
+            .arg("-keyfile")
+            .arg(&self.key_path)
+            .arg("-in")
+            .arg(&csr)
+            .arg("-out")
+            .arg(&cert_path)
+            .args([
+                "-startdate",
+                "20200101000000Z",
+                "-enddate",
+                "20210101000000Z",
+                "-config",
+            ])
+            .arg(&ca_config)
+            .arg("-batch")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "openssl expired certificate failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        self.finish(cert_path, key_path)
+    }
+
+    fn csr(&self, host: &str) -> std::path::PathBuf {
+        let key_path = self._directory.path().join("req.key");
+        let csr_path = self._directory.path().join("req.csr");
+        let output = std::process::Command::new("openssl")
+            .args([
+                "req", "-new", "-newkey", "rsa:2048", "-sha256", "-nodes", "-subj",
+            ])
+            .arg(format!("/CN={host}"))
+            .arg("-addext")
+            .arg(format!("subjectAltName=DNS:{host}"))
+            .arg("-keyout")
+            .arg(&key_path)
+            .arg("-out")
+            .arg(&csr_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "openssl CSR failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        csr_path
+    }
+
+    fn finish(
+        &self,
+        cert_path: std::path::PathBuf,
+        key_path: std::path::PathBuf,
+    ) -> TestCertificate {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let certificate = CertificateDer::from_pem_file(&cert_path).unwrap();
+        // TestCertificate keeps its own TempDir alive; here the files
+        // live under the CA's TempDir, so share it via the wrapper.
+        TestCertificate {
+            _directory: tempfile::tempdir().unwrap(),
+            cert_path,
+            key_path,
+            certificate,
+        }
+    }
+}
+
+fn client_cert_settings(ca: &TestClientCa) -> String {
+    format!(
+        "require_client_certificate = true\nclient_ca_file = \"{}\"",
+        ca.cert_path.display()
+    )
+}
+
+fn tls_client_config_with_client_cert(
+    certificates: &[&TestCertificate],
+    versions: &'static [&'static rustls::SupportedProtocolVersion],
+    alpn: &[&[u8]],
+    client_certificate: &TestCertificate,
+) -> Arc<ClientConfig> {
+    let mut roots = RootCertStore::empty();
+    for certificate in certificates {
+        roots.add(certificate.certificate.clone()).unwrap();
+    }
+    let key = PrivateKeyDer::from_pem_file(&client_certificate.key_path).unwrap();
+    let mut config =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(versions)
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(vec![client_certificate.certificate.clone()], key)
+            .unwrap();
+    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
+    Arc::new(config)
+}
+
+async fn spawn_client_auth_rook(ca: &TestClientCa) -> (TestCertificate, HttpsRook, TaskGuard) {
+    let certificate = TestCertificate::generate("example.com");
+    let (upstream, upstream_task) = spawn_identity_upstream("ok").await;
+    let rook = spawn_https_rook_site(upstream, &certificate, "", &client_cert_settings(ca)).await;
+    (certificate, rook, upstream_task)
+}
+
+/// Connect and confirm the request is not served. TLS 1.3 completes
+/// from the client's view before the server checks the client
+/// certificate, so the refusal may surface either at the handshake or
+/// as a dead connection when the request is attempted; what must NOT
+/// happen is an HTTP response.
+async fn assert_client_auth_refused(addr: SocketAddr, config: Arc<ClientConfig>) {
+    let mut stream = match timeout(IO_TIMEOUT, connect_tls(addr, "example.com", config)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(_)) => return,
+        Err(_) => panic!("client-auth refusal check timed out at the handshake"),
+    };
+    let _ = stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+        .await;
+    let mut body = Vec::new();
+    let read = timeout(IO_TIMEOUT, stream.read_to_end(&mut body)).await;
+    match read {
+        Ok(_) => assert!(
+            !body.starts_with(b"HTTP/"),
+            "the request must not be served to a refused client"
+        ),
+        Err(_) => panic!("client-auth refusal check: connection neither failed nor closed"),
+    }
+}
+
+#[tokio::test]
+async fn client_certificate_required_refuses_connections_without_one() {
+    let ca = TestClientCa::generate();
+    let (certificate, rook, _upstream) = spawn_client_auth_rook(&ca).await;
+    let config = tls_client_config(&[&certificate], TLS13_VERSIONS, &[b"http/1.1"]);
+    assert_client_auth_refused(rook.https_addr, config).await;
+}
+
+#[tokio::test]
+async fn client_certificate_from_a_wrong_ca_is_refused() {
+    let ca = TestClientCa::generate();
+    let wrong_ca = TestClientCa::generate();
+    let wrong_client = wrong_ca.issue("example.com");
+    let (certificate, rook, _upstream) = spawn_client_auth_rook(&ca).await;
+    let config = tls_client_config_with_client_cert(
+        &[&certificate],
+        TLS13_VERSIONS,
+        &[b"http/1.1"],
+        &wrong_client,
+    );
+    assert_client_auth_refused(rook.https_addr, config).await;
+}
+
+#[tokio::test]
+async fn expired_client_certificate_is_refused() {
+    let ca = TestClientCa::generate();
+    let client = ca.issue_expired("example.com");
+    let (certificate, rook, _upstream) = spawn_client_auth_rook(&ca).await;
+    let config = tls_client_config_with_client_cert(
+        &[&certificate],
+        TLS13_VERSIONS,
+        &[b"http/1.1"],
+        &client,
+    );
+    assert_client_auth_refused(rook.https_addr, config).await;
+}
+
+#[tokio::test]
+async fn valid_client_certificate_serves_http1() {
+    let ca = TestClientCa::generate();
+    let client = ca.issue("example.com");
+    let (certificate, rook, _upstream) = spawn_client_auth_rook(&ca).await;
+    let config = tls_client_config_with_client_cert(
+        &[&certificate],
+        TLS13_VERSIONS,
+        &[b"http/1.1"],
+        &client,
+    );
+    let response = send_tls_http1(
+        rook.https_addr,
+        "example.com",
+        config,
+        "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"ok");
+}
+
+#[tokio::test]
+async fn valid_client_certificate_serves_http2() {
+    let ca = TestClientCa::generate();
+    let client = ca.issue("example.com");
+    let (certificate, rook, _upstream) = spawn_client_auth_rook(&ca).await;
+    let config =
+        tls_client_config_with_client_cert(&[&certificate], TLS13_VERSIONS, &[b"h2"], &client);
+    let stream = timeout(
+        IO_TIMEOUT,
+        connect_tls(rook.https_addr, "example.com", config),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (mut sender, connection) = hyper::client::conn::http2::handshake::<_, _, Empty<Bytes>>(
+        TokioExecutor::new(),
+        TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    let connection_task = tokio::spawn(async move {
+        connection.await.unwrap();
+    });
+    let _connection_task = TaskGuard(connection_task);
+    let request = hyper::Request::builder()
+        .method("GET")
+        .uri("https://example.com/")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let response = timeout(IO_TIMEOUT, sender.send_request(request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+}
+
+#[tokio::test]
+async fn client_ca_file_hot_reloads_with_the_certificate() {
+    let ca = TestClientCa::generate();
+    let client = ca.issue("example.com");
+    let (certificate, rook, _upstream) = spawn_client_auth_rook(&ca).await;
+    // Sanity: the CA1 client works before the reload.
+    let config = tls_client_config_with_client_cert(
+        &[&certificate],
+        TLS13_VERSIONS,
+        &[b"http/1.1"],
+        &client,
+    );
+    assert!(
+        timeout(
+            IO_TIMEOUT,
+            connect_tls(rook.https_addr, "example.com", config)
+        )
+        .await
+        .unwrap()
+        .is_ok()
+    );
+
+    // Replace the CA file in place; the store's reload loop picks it up.
+    let new_ca = TestClientCa::generate();
+    let new_client = new_ca.issue("example.com");
+    std::fs::copy(&new_ca.cert_path, &ca.cert_path).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let old_config = tls_client_config_with_client_cert(
+            &[&certificate],
+            TLS13_VERSIONS,
+            &[b"http/1.1"],
+            &client,
+        );
+        // TLS 1.3 completes from the client's view before the server
+        // checks the certificate: a refused client still "connects",
+        // but its request must not be served.
+        let mut old_stream = match timeout(
+            IO_TIMEOUT,
+            connect_tls(rook.https_addr, "example.com", old_config),
+        )
+        .await
+        .unwrap()
+        {
+            Ok(stream) => stream,
+            Err(_) => panic!("old client: handshake-level refusal is also acceptable"),
+        };
+        let _ = old_stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+            .await;
+        let mut old_body = Vec::new();
+        let old_read = timeout(IO_TIMEOUT, old_stream.read_to_end(&mut old_body)).await;
+        let old_refused = old_read.is_ok() && !old_body.starts_with(b"HTTP/");
+        let new_config = tls_client_config_with_client_cert(
+            &[&certificate],
+            TLS13_VERSIONS,
+            &[b"http/1.1"],
+            &new_client,
+        );
+        let new_stream = timeout(
+            IO_TIMEOUT,
+            connect_tls(rook.https_addr, "example.com", new_config),
+        )
+        .await
+        .unwrap();
+        if old_refused && new_stream.is_ok() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "client CA file did not take effect within 15s"
+        );
+        sleep(Duration::from_millis(200)).await;
+    }
 }

@@ -10,12 +10,13 @@ use hyper_util::{
     server::conn::auto::Builder as AutoBuilder,
 };
 use rustls::ServerConfig;
+use rustls::server::Acceptor as TlsClientHelloAcceptor;
 use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinSet,
     time::{interval, sleep, timeout},
 };
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::LazyConfigAcceptor;
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -79,6 +80,7 @@ pub async fn run(config: Config) -> Result<()> {
         Some(_) => {
             let certificates = CertificateStore::load(&config.sites)?;
             let server_config = certificates.server_config(config.server.allow_tls12)?;
+            certificates.init_client_configs(config.server.allow_tls12)?;
             Some((certificates, server_config))
         }
         None => None,
@@ -405,7 +407,6 @@ async fn run_https(
     let listener = TcpListener::bind(listen)
         .await
         .with_context(|| format!("could not bind {listen}"))?;
-    let acceptor = TlsAcceptor::from(server_config);
     info!(%listen, "Rook HTTPS is listening");
 
     let shutdown = shutdown_signal();
@@ -444,7 +445,7 @@ async fn run_https(
                 spawn_https_connection(
                     &mut connections,
                     &state,
-                    acceptor.clone(),
+                    (server_config.clone(), certificates.clone()),
                     stream,
                     peer,
                     permit,
@@ -467,7 +468,7 @@ async fn run_https(
 fn spawn_https_connection(
     connections: &mut JoinSet<()>,
     state: &Arc<AppState>,
-    acceptor: TlsAcceptor,
+    tls: (Arc<ServerConfig>, Arc<CertificateStore>),
     stream: TcpStream,
     peer: std::net::SocketAddr,
     permit: crate::limit::ConnectionPermit,
@@ -488,14 +489,44 @@ fn spawn_https_connection(
             debug!(%peer, "HTTPS connection closed before its first byte");
             return;
         }
-        let stream = match timeout(header_read_timeout, acceptor.accept(stream)).await {
-            Ok(Ok(stream)) => stream,
+        // Read the ClientHello first: sites that require a client
+        // certificate need a different TLS configuration (a verifier of
+        // the site's CA file), chosen by server name before the
+        // handshake completes.
+        let accepted = match timeout(
+            header_read_timeout,
+            LazyConfigAcceptor::new(TlsClientHelloAcceptor::default(), stream),
+        )
+        .await
+        {
+            Ok(Ok(accepted)) => accepted,
             Ok(Err(error)) => {
                 debug!(%peer, error = %error, "TLS handshake failed");
                 connection_state.metrics.tls_handshake_failed();
                 // A failed handshake on a direct connection strikes. A
                 // trusted-proxy peer is exempt (it cannot be attributed
                 // to a visitor), which the tracker enforces itself.
+                strikes.strike(peer.ip(), crate::strike::StrikeReason::FailedHandshake);
+                return;
+            }
+            Err(_) => {
+                debug!(%peer, "TLS handshake timed out");
+                connection_state.metrics.tls_handshake_failed();
+                strikes.strike(peer.ip(), crate::strike::StrikeReason::FailedHandshake);
+                return;
+            }
+        };
+        let (default_config, certificates) = &tls;
+        let server_config = accepted
+            .client_hello()
+            .server_name()
+            .and_then(|name| certificates.client_auth_config(name))
+            .unwrap_or_else(|| default_config.clone());
+        let stream = match timeout(header_read_timeout, accepted.into_stream(server_config)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                debug!(%peer, error = %error, "TLS handshake failed");
+                connection_state.metrics.tls_handshake_failed();
                 strikes.strike(peer.ip(), crate::strike::StrikeReason::FailedHandshake);
                 return;
             }

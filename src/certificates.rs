@@ -8,13 +8,14 @@ use std::{
 };
 
 use rustls::{
-    ServerConfig,
+    RootCertStore, ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
-    server::{ClientHello, ResolvesServerCert},
+    server::danger::ClientCertVerifier,
+    server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier},
     sign::CertifiedKey,
 };
 use thiserror::Error;
-use tracing::warn;
+use tracing::{info, warn};
 use x509_parser::{
     der_parser::der::{DerObjectContent, parse_der},
     parse_x509_certificate,
@@ -107,12 +108,56 @@ pub enum CertificateError {
     },
     #[error("could not construct the TLS server configuration: {0}")]
     ServerConfig(#[source] rustls::Error),
+    #[error("could not open the client CA file {path}: {source}")]
+    ReadClientCa {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("client CA file {path} contains no certificates")]
+    EmptyClientCa { path: PathBuf },
+    #[error("could not build the client-certificate verifier for {path}: {message}")]
+    ClientVerifier { path: PathBuf, message: String },
 }
 
 pub fn acme_certificate_paths(site: &SiteConfig) -> Option<(PathBuf, PathBuf)> {
     let host = site.hosts.first()?;
     let directory = site.acme.as_ref()?.state_dir.join(host).join("current");
     Some((directory.join("cert.pem"), directory.join("key.pem")))
+}
+
+/// Load the CA (or CAs) that sign accepted client certificates and
+/// build the verifier. The file must contain at least one certificate;
+/// verification itself (chain to these roots, expiry, signatures) is
+/// webpki's, exactly as rustls' own client-auth support does it.
+fn build_client_verifier(path: &Path) -> Result<Arc<dyn ClientCertVerifier>, CertificateError> {
+    let file = File::open(path).map_err(|source| CertificateError::ReadClientCa {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_reader_iter(BufReader::new(file))
+        .filter_map(Result::ok)
+        .collect();
+    if certs.is_empty() {
+        return Err(CertificateError::EmptyClientCa {
+            path: path.to_path_buf(),
+        });
+    }
+    let mut roots = RootCertStore::empty();
+    for cert in certs {
+        roots
+            .add(cert)
+            .map_err(|error| CertificateError::ClientVerifier {
+                path: path.to_path_buf(),
+                message: error.to_string(),
+            })?;
+    }
+    WebPkiClientVerifier::builder(Arc::new(roots))
+        .build()
+        .map_err(|error| CertificateError::ClientVerifier {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        })
 }
 
 #[derive(Debug)]
@@ -155,10 +200,26 @@ struct CertificateSource {
     error_state: CertificateErrorState,
 }
 
+/// One site's client-certificate requirement. The CA file is re-read
+/// on reload and the site's server configuration rebuilt (and swapped
+/// in atomically), mirroring how server certificates reload.
+#[derive(Debug)]
+struct ClientCertSource {
+    site: usize,
+    hosts: Vec<String>,
+    path: PathBuf,
+}
+
 #[derive(Debug)]
 pub struct CertificateStore {
     certificates: RwLock<HashMap<String, Arc<CertifiedKey>>>,
     sources: Vec<CertificateSource>,
+    client_sources: Vec<ClientCertSource>,
+    /// Per-host TLS server configuration for hosts that require a
+    /// client certificate; rebuilt per site on CA reload. Filled by
+    /// `init_client_configs` (which learns the TLS version policy).
+    client_configs: RwLock<HashMap<String, Arc<ServerConfig>>>,
+    allow_tls12: std::sync::atomic::AtomicBool,
 }
 
 impl CertificateStore {
@@ -174,6 +235,7 @@ impl CertificateStore {
         let mut certificates = HashMap::new();
         let mut host_sites = HashMap::new();
         let mut sources = Vec::with_capacity(sites.len());
+        let mut client_sources = Vec::new();
 
         for (site_index, site) in sites.iter().enumerate() {
             let Some(first_host) = site.hosts.first() else {
@@ -247,32 +309,117 @@ impl CertificateStore {
             sources.push(source);
         }
 
+        // Per-site client-certificate requirements. The CA file must
+        // parse now (config check fails otherwise); a reload later
+        // keeps the last good verifier on error, like certificates.
+        for (site_index, site) in sites.iter().enumerate() {
+            if !site.require_client_certificate {
+                continue;
+            }
+            let path = site
+                .client_ca_file
+                .clone()
+                .expect("require_client_certificate implies client_ca_file (config validation)");
+            // Parse the file now so `--check` catches a bad CA file.
+            let _ = build_client_verifier(&path)?;
+            client_sources.push(ClientCertSource {
+                site: site_index,
+                hosts: site.hosts.iter().map(|h| normalize_host(h)).collect(),
+                path,
+            });
+        }
         Ok(Arc::new(Self {
             certificates: RwLock::new(certificates),
             sources,
+            client_sources,
+            client_configs: RwLock::new(HashMap::new()),
+            allow_tls12: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
-    pub fn server_config(
+    fn server_config_with(
         self: &Arc<Self>,
         allow_tls12: bool,
+        client_verifier: Option<Arc<dyn ClientCertVerifier>>,
     ) -> Result<Arc<ServerConfig>, CertificateError> {
         let versions: &[&rustls::SupportedProtocolVersion] = if allow_tls12 {
             &[&rustls::version::TLS13, &rustls::version::TLS12]
         } else {
             &[&rustls::version::TLS13]
         };
-        let mut config =
+        let builder =
             ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                 .with_protocol_versions(versions)
-                .map_err(CertificateError::ServerConfig)?
+                .map_err(CertificateError::ServerConfig)?;
+        let mut config = match client_verifier {
+            Some(verifier) => builder
+                .with_client_cert_verifier(verifier)
+                .with_cert_resolver(self.clone()),
+            None => builder
                 .with_no_client_auth()
-                .with_cert_resolver(self.clone());
+                .with_cert_resolver(self.clone()),
+        };
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         Ok(Arc::new(config))
     }
 
-    pub fn reload(&self) {
+    pub fn server_config(
+        self: &Arc<Self>,
+        allow_tls12: bool,
+    ) -> Result<Arc<ServerConfig>, CertificateError> {
+        self.server_config_with(allow_tls12, None)
+    }
+
+    /// Build the per-host client-auth server configurations once
+    /// (allow_tls12 is remembered for reloads).
+    pub fn init_client_configs(
+        self: &Arc<Self>,
+        allow_tls12: bool,
+    ) -> Result<(), CertificateError> {
+        self.allow_tls12
+            .store(allow_tls12, std::sync::atomic::Ordering::Relaxed);
+        let configs = self.build_client_configs()?;
+        let mut client_configs = match self.client_configs.write() {
+            Ok(configs) => configs,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *client_configs = configs;
+        Ok(())
+    }
+
+    fn build_client_configs(
+        self: &Arc<Self>,
+    ) -> Result<HashMap<String, Arc<ServerConfig>>, CertificateError> {
+        let mut per_host = HashMap::new();
+        for source in &self.client_sources {
+            let config = self.build_client_config(source)?;
+            for host in &source.hosts {
+                per_host.insert(host.clone(), Arc::clone(&config));
+            }
+        }
+        Ok(per_host)
+    }
+
+    fn build_client_config(
+        self: &Arc<Self>,
+        source: &ClientCertSource,
+    ) -> Result<Arc<ServerConfig>, CertificateError> {
+        let allow_tls12 = self.allow_tls12.load(std::sync::atomic::Ordering::Relaxed);
+        let verifier = build_client_verifier(&source.path)?;
+        self.server_config_with(allow_tls12, Some(verifier))
+    }
+
+    /// The client-auth configuration for a server name, if that host
+    /// requires a client certificate.
+    pub fn client_auth_config(&self, server_name: &str) -> Option<Arc<ServerConfig>> {
+        let client_configs = match self.client_configs.read() {
+            Ok(configs) => configs,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        client_configs.get(&normalize_host(server_name)).cloned()
+    }
+
+    pub fn reload(self: &Arc<Self>) {
         for source in &self.sources {
             let certified_key = match load_source_certificate(source) {
                 Ok(Some(key)) => Arc::new(key),
@@ -293,6 +440,27 @@ impl CertificateStore {
             };
             for host in &source.hosts {
                 certificates.insert(host.clone(), Arc::clone(&certified_key));
+            }
+        }
+        for source in &self.client_sources {
+            match self.build_client_config(source) {
+                Ok(config) => {
+                    let mut client_configs = match self.client_configs.write() {
+                        Ok(configs) => configs,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    for host in &source.hosts {
+                        client_configs.insert(host.clone(), Arc::clone(&config));
+                    }
+                    info!(site = source.site, "client CA file reloaded");
+                }
+                Err(error) => {
+                    warn!(
+                        site = source.site,
+                        %error,
+                        "client CA file reload failed; keeping the last valid configuration"
+                    );
+                }
             }
         }
     }
@@ -720,6 +888,8 @@ D0gQNmyHayjWoyvGpiGtQMHrGw==\n\
             root: None,
             tls_cert: Some(paths.0.clone()),
             tls_key: Some(paths.1.clone()),
+            client_ca_file: None,
+            require_client_certificate: false,
             routes: vec![],
             strikes: crate::config::StrikeRulesConfig::default(),
             preserve_upstream_headers: vec![],
@@ -768,6 +938,8 @@ D0gQNmyHayjWoyvGpiGtQMHrGw==\n\
             root: None,
             tls_cert: None,
             tls_key: None,
+            client_ca_file: None,
+            require_client_certificate: false,
             strikes: crate::config::StrikeRulesConfig::default(),
             routes: vec![],
             preserve_upstream_headers: vec![],

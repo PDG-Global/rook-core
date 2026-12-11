@@ -779,6 +779,8 @@ PBU0gcD3kQT2VvHSYVcBmgMTfj5wcNOajJLtTQfhA5bdHDnZ2u5586JTMyuM7va5\n\
             root: None,
             tls_cert: None,
             tls_key: None,
+            client_ca_file: None,
+            require_client_certificate: false,
             routes: Vec::new(),
             strikes: crate::config::StrikeRulesConfig::default(),
             preserve_upstream_headers: Vec::new(),
