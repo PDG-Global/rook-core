@@ -471,6 +471,18 @@ impl CertificateStore {
                     Err(poisoned) => poisoned.into_inner(),
                 };
                 if *last == stamp {
+                    // Clear here too: a reload after a transient read
+                    // error recovers when the unchanged stamp proves
+                    // the served bytes are the good ones; without this
+                    // the error state (and its warning) would persist
+                    // until the file changed.
+                    drop(last);
+                    if source.error_state.clear() {
+                        info!(
+                            site = source.site,
+                            "client CA file recovered; the served configuration is unchanged"
+                        );
+                    }
                     continue;
                 }
             }
@@ -1138,6 +1150,48 @@ D0gQNmyHayjWoyvGpiGtQMHrGw==\n\
         let (solo_cert, solo_key) = write_pair(directory.path(), "solo", TEST_CERTIFICATE);
         let solo = load_certified_key(&solo_cert, &solo_key).unwrap();
         assert_eq!(solo.cert.len(), 1);
+    }
+
+    #[test]
+    fn client_ca_reload_recovers_when_original_bytes_are_restored() {
+        let directory = tempfile::tempdir().unwrap();
+        let ca_path = directory.path().join("ca.pem");
+        let good_bytes = CHAIN_ROOT;
+        std::fs::write(&ca_path, good_bytes).unwrap();
+        let (cert_path, key_path) = write_pair(directory.path(), "site", TEST_CERTIFICATE);
+        let mut site = supplied_site("example.com", &(cert_path, key_path));
+        site.client_ca_file = Some(ca_path.clone());
+        site.require_client_certificate = true;
+        let store = CertificateStore::load(&[site]).unwrap();
+        assert!(!store.client_sources[0].error_state.clear());
+
+        // Corrupt the CA: the reload attempt fails and the error state
+        // is set (the last good verifier keeps serving).
+        std::fs::write(
+            &ca_path,
+            "-----BEGIN CERTIFICATE-----\nnot-a-cert\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        Arc::clone(&store).reload();
+        assert!(
+            store.client_sources[0].error_state.clear(),
+            "the corrupt reload sets the error state"
+        );
+        // Re-set it (the clear above consumed it) so the recovery path
+        // has something to clear.
+        store.client_sources[0]
+            .error_state
+            .note("synthetic".to_string());
+
+        // Restore the ORIGINAL bytes: the content stamp matches the
+        // last good load, so the reload takes the unchanged path —
+        // which must still clear the error state.
+        std::fs::write(&ca_path, good_bytes).unwrap();
+        Arc::clone(&store).reload();
+        assert!(
+            !store.client_sources[0].error_state.clear(),
+            "restoring the good bytes recovers the error state even on the unchanged path"
+        );
     }
 
     #[test]
