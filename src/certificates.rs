@@ -471,11 +471,11 @@ impl CertificateStore {
                     Err(poisoned) => poisoned.into_inner(),
                 };
                 if *last == stamp {
-                    // Follow-up review low: clear here too — a manual
-                    // reload after a transient read error recovers when
-                    // the unchanged stamp proves the served bytes are
-                    // the good ones; without this the error state (and
-                    // its warning) would persist until the file changed.
+                    // Clear here too: a reload after a transient read
+                    // error recovers when the unchanged stamp proves
+                    // the served bytes are the good ones; without this
+                    // the error state (and its warning) would persist
+                    // until the file changed.
                     drop(last);
                     if source.error_state.clear() {
                         info!(
@@ -1185,7 +1185,7 @@ D0gQNmyHayjWoyvGpiGtQMHrGw==\n\
 
         // Restore the ORIGINAL bytes: the content stamp matches the
         // last good load, so the reload takes the unchanged path —
-        // which must still clear the error state (follow-up low).
+        // which must still clear the error state.
         std::fs::write(&ca_path, good_bytes).unwrap();
         Arc::clone(&store).reload();
         assert!(
