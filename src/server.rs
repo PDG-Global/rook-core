@@ -521,10 +521,7 @@ fn spawn_https_connection(
         let auth_config = server_name_for_config
             .as_deref()
             .and_then(|name| certificates.client_auth_config(name));
-        // Proof for the request layer: the handshake is about to verify
-        // (and require) a client certificate for THIS name only when a
-        // client-auth configuration was chosen for it.
-        let client_cert_verified = auth_config.as_ref().and(server_name_for_config.clone());
+        let client_auth_chosen = auth_config.is_some();
         let server_config = auth_config.unwrap_or_else(|| default_config.clone());
         let stream = match timeout(header_read_timeout, accepted.into_stream(server_config)).await {
             Ok(Ok(stream)) => stream,
@@ -540,6 +537,21 @@ fn spawn_https_connection(
                 strikes.strike(peer.ip(), crate::strike::StrikeReason::FailedHandshake);
                 return;
             }
+        };
+        // Proof for the request layer, taken from what the handshake
+        // ACTUALLY verified: a client certificate is present on this
+        // connection and a client-auth configuration was chosen for the
+        // server name. Never set from the configuration choice alone.
+        let client_cert_verified = if client_auth_chosen
+            && stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .is_some_and(|certificates| !certificates.is_empty())
+        {
+            server_name_for_config.clone()
+        } else {
+            None
         };
         let server_name = stream.get_ref().1.server_name().map(ToOwned::to_owned);
         let http2 = stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());

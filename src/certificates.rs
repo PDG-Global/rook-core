@@ -132,10 +132,8 @@ pub fn acme_certificate_paths(site: &SiteConfig) -> Option<(PathBuf, PathBuf)> {
 /// build the verifier. The file must contain at least one certificate;
 /// verification itself (chain to these roots, expiry, signatures) is
 /// webpki's, exactly as rustls' own client-auth support does it.
-fn ca_file_mtime(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
-        .ok()
+fn ca_file_stamp(path: &Path) -> Option<Vec<u8>> {
+    std::fs::read(path).ok()
 }
 
 fn build_client_verifier(path: &Path) -> Result<Arc<dyn ClientCertVerifier>, CertificateError> {
@@ -221,10 +219,12 @@ struct ClientCertSource {
     site: usize,
     hosts: Vec<String>,
     path: PathBuf,
-    /// The CA file's modification time at the last successful load;
+    /// A content stamp of the CA file at the last successful load;
     /// reload skips the rebuild when it has not changed (rebuilding
     /// every tick would log noise and drop the TLS session cache).
-    ca_file_stamp: Mutex<Option<SystemTime>>,
+    /// Contents, not mtime: a rewrite that preserves the modification
+    /// time (cp -p, rsync -t, touch -r) must still be picked up.
+    ca_file_stamp: Mutex<Option<Vec<u8>>>,
 }
 
 #[derive(Debug)]
@@ -342,7 +342,7 @@ impl CertificateStore {
             client_sources.push(ClientCertSource {
                 site: site_index,
                 hosts: site.hosts.iter().map(|h| normalize_host(h)).collect(),
-                ca_file_stamp: Mutex::new(ca_file_mtime(&path)),
+                ca_file_stamp: Mutex::new(ca_file_stamp(&path)),
                 path,
             });
         }
@@ -461,7 +461,7 @@ impl CertificateStore {
             }
         }
         for source in &self.client_sources {
-            let stamp = ca_file_mtime(&source.path);
+            let stamp = ca_file_stamp(&source.path);
             {
                 let last = match source.ca_file_stamp.lock() {
                     Ok(last) => last,

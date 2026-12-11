@@ -5363,3 +5363,220 @@ async fn uppercase_and_trailing_dot_sni_still_match_the_client_auth_host() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// The ACME HTTP-01 path must stay reachable WITHOUT a client
+/// certificate on a protected site, or renewal breaks. The rule only
+/// guards the redirect/root/proxy/WebSocket paths behind it.
+#[tokio::test]
+async fn acme_http01_is_served_without_a_client_certificate_on_a_protected_site() {
+    let ca = TestClientCa::generate();
+    let certificate = TestCertificate::generate("example.com");
+    let http_addr = free_addr().await;
+    let https_addr = free_addr().await;
+    let upstream = free_addr().await;
+    let settings = format!("https_listen = \"{https_addr}\"");
+    let input = rook_config_site(http_addr, &[upstream], &settings, "", "").replace(
+        "hosts = [\"example.com\"]",
+        &format!(
+            "hosts = [\"example.com\"]\ntls_cert = \"{}\"\ntls_key = \"{}\"\n{}",
+            certificate.cert_path.display(),
+            certificate.key_path.display(),
+            client_cert_settings(&ca)
+        ),
+    );
+    let state = AppState::new(
+        Config::parse(&input).unwrap(),
+        None,
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    );
+    assert!(state.acme_challenges.insert(
+        "Example.COM",
+        "test-token",
+        "test-key-authorization".to_owned()
+    ));
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let service_state = Arc::clone(&state);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, peer)) = listener.accept().await else {
+                return;
+            };
+            let service_state = Arc::clone(&service_state);
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(move |mut request| {
+                    request.extensions_mut().insert(RequestScheme::Http);
+                    Arc::clone(&service_state).handle(peer, request)
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    let _task = TaskGuard(task);
+
+    // The challenge is served — no client certificate needed.
+    let response = send_request(
+        addr,
+        "GET /.well-known/acme-challenge/test-token HTTP/1.1\r\nHost: example.com\r\n\r\n",
+    )
+    .await;
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"test-key-authorization");
+
+    // Everything behind it on the same site is still refused.
+    let response = send_request(
+        addr,
+        "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(response.status, 421);
+}
+
+/// A CA file that reloads as garbage keeps the last good verifier:
+/// previously-valid certificates keep working and connections without
+/// one are still refused — never a fall-back to "no check".
+#[tokio::test]
+async fn bad_client_ca_reload_keeps_enforcing_the_last_good_verifier() {
+    let ca = TestClientCa::generate();
+    let client = ca.issue("example.com");
+    let (certificate, rook, _upstream) = spawn_client_auth_rook(&ca).await;
+    // Sanity before the corruption.
+    let config = tls_client_config_with_client_cert(
+        &[&certificate],
+        TLS13_VERSIONS,
+        &[b"http/1.1"],
+        &client,
+    );
+    assert!(
+        timeout(
+            IO_TIMEOUT,
+            connect_tls(rook.https_addr, "example.com", config)
+        )
+        .await
+        .unwrap()
+        .is_ok()
+    );
+
+    // Corrupt the CA file in place (mtime AND contents change — even a
+    // content-aware reload sees a file that cannot be a verifier).
+    std::fs::write(
+        &ca.cert_path,
+        "-----BEGIN CERTIFICATE-----\nnot-a-cert\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut valid_still_served = false;
+    let mut no_cert_still_refused = false;
+    while Instant::now() < deadline && !(valid_still_served && no_cert_still_refused) {
+        let config = tls_client_config_with_client_cert(
+            &[&certificate],
+            TLS13_VERSIONS,
+            &[b"http/1.1"],
+            &client,
+        );
+        let response = send_tls_http1(
+            rook.https_addr,
+            "example.com",
+            config,
+            "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        if response.status == 200 {
+            valid_still_served = true;
+        }
+        let config = tls_client_config(&[&certificate], TLS13_VERSIONS, &[b"http/1.1"]);
+        let mut stream = match timeout(
+            IO_TIMEOUT,
+            connect_tls(rook.https_addr, "example.com", config),
+        )
+        .await
+        .unwrap()
+        {
+            Ok(stream) => stream,
+            Err(_) => panic!("no-cert handshake refusal is also acceptable"),
+        };
+        let _ = stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+            .await;
+        let mut body = Vec::new();
+        let read = timeout(IO_TIMEOUT, stream.read_to_end(&mut body)).await;
+        if read.is_ok() && !body.starts_with(b"HTTP/") {
+            no_cert_still_refused = true;
+        }
+        if valid_still_served && no_cert_still_refused {
+            return;
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    panic!(
+        "after a bad CA reload: valid certificate served={valid_still_served}, no-cert refused={no_cert_still_refused}"
+    );
+}
+
+/// CA rotation that preserves the file's mtime must still be picked up
+/// (cp -p, rsync -t, touch -r): reload compares contents.
+#[tokio::test]
+async fn client_ca_rotation_with_preserved_mtime_is_not_missed() {
+    let ca = TestClientCa::generate();
+    let client = ca.issue("example.com");
+    let (certificate, rook, _upstream) = spawn_client_auth_rook(&ca).await;
+    let new_ca = TestClientCa::generate();
+    let new_client = new_ca.issue("example.com");
+
+    // Preserve the mtime of the old CA file on the rotated content.
+    let old_mtime = std::fs::metadata(&ca.cert_path)
+        .and_then(|metadata| metadata.modified())
+        .unwrap();
+    std::fs::write(&ca.cert_path, std::fs::read(&new_ca.cert_path).unwrap()).unwrap();
+    let stat = std::fs::File::open(&ca.cert_path).unwrap();
+    stat.set_modified(old_mtime).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let old_config = tls_client_config_with_client_cert(
+            &[&certificate],
+            TLS13_VERSIONS,
+            &[b"http/1.1"],
+            &client,
+        );
+        let mut old_stream = match timeout(
+            IO_TIMEOUT,
+            connect_tls(rook.https_addr, "example.com", old_config),
+        )
+        .await
+        .unwrap()
+        {
+            Ok(stream) => stream,
+            Err(_) => panic!("handshake-level refusal of the old client is also acceptable"),
+        };
+        let _ = old_stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+            .await;
+        let mut old_body = Vec::new();
+        let old_read = timeout(IO_TIMEOUT, old_stream.read_to_end(&mut old_body)).await;
+        let old_refused = old_read.is_ok() && !old_body.starts_with(b"HTTP/");
+        let new_config = tls_client_config_with_client_cert(
+            &[&certificate],
+            TLS13_VERSIONS,
+            &[b"http/1.1"],
+            &new_client,
+        );
+        let new_stream = timeout(
+            IO_TIMEOUT,
+            connect_tls(rook.https_addr, "example.com", new_config),
+        )
+        .await
+        .unwrap();
+        if old_refused && new_stream.is_ok() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "CA rotation with a preserved mtime was missed within 15s"
+        );
+        sleep(Duration::from_millis(200)).await;
+    }
+}
