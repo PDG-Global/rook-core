@@ -25,7 +25,7 @@ use crate::{
     config::Config,
     framing::FramingGuardIo,
     io::WriteTimeoutIo,
-    proxy::{AppState, ConnectionLease, RequestScheme, TlsServerName},
+    proxy::{AppState, ClientCertVerified, ConnectionLease, RequestScheme, TlsServerName},
 };
 
 pub fn validate_local(config: &Config) -> Result<()> {
@@ -517,11 +517,15 @@ fn spawn_https_connection(
             }
         };
         let (default_config, certificates) = &tls;
-        let server_config = accepted
-            .client_hello()
-            .server_name()
-            .and_then(|name| certificates.client_auth_config(name))
-            .unwrap_or_else(|| default_config.clone());
+        let server_name_for_config = accepted.client_hello().server_name().map(ToOwned::to_owned);
+        let auth_config = server_name_for_config
+            .as_deref()
+            .and_then(|name| certificates.client_auth_config(name));
+        // Proof for the request layer: the handshake is about to verify
+        // (and require) a client certificate for THIS name only when a
+        // client-auth configuration was chosen for it.
+        let client_cert_verified = auth_config.as_ref().and(server_name_for_config.clone());
+        let server_config = auth_config.unwrap_or_else(|| default_config.clone());
         let stream = match timeout(header_read_timeout, accepted.into_stream(server_config)).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(error)) => {
@@ -550,6 +554,7 @@ fn spawn_https_connection(
         let io = Box::pin(io);
         let activity = ConnectionActivity::default();
         let service_activity = activity.clone();
+        let service_client_cert_verified = client_cert_verified.clone();
         let service = service_fn(move |mut request| {
             request
                 .extensions_mut()
@@ -560,6 +565,11 @@ fn spawn_https_connection(
                 request
                     .extensions_mut()
                     .insert(TlsServerName(server_name.clone()));
+            }
+            if let Some(verified) = &service_client_cert_verified {
+                request
+                    .extensions_mut()
+                    .insert(ClientCertVerified(verified.clone()));
             }
             let framing_control = framing_control.clone();
             let service_state = Arc::clone(&service_state);

@@ -4930,3 +4930,436 @@ async fn client_ca_file_hot_reloads_with_the_certificate() {
         sleep(Duration::from_millis(200)).await;
     }
 }
+
+/// Request rook over TLS without SNI (an IP-literal URL means no
+/// server name is sent) and return the status line curl prints.
+/// Certificate verification is off (`-k`): the test exercises the
+/// request-time rule, which runs after the handshake completes.
+async fn curl_without_sni(addr: SocketAddr, extra_args: &[String]) -> (Option<i32>, String) {
+    let mut args: Vec<String> = vec![
+        "-sk".to_owned(),
+        "--max-time".to_owned(),
+        "5".to_owned(),
+        "-H".to_owned(),
+        "Host: example.com".to_owned(),
+        format!("https://{addr}/"),
+    ];
+    args.extend(extra_args.iter().cloned());
+    let output = tokio::process::Command::new("curl")
+        .args(&args)
+        .output()
+        .await
+        .expect("curl failed to spawn");
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
+}
+
+/// A two-site rook: `example.com` requires client certificates signed
+/// by `ca`, `b.example.com` requires none, both share one listener and
+/// one upstream.
+async fn spawn_two_site_client_auth_rook(
+    ca: &TestClientCa,
+    certificate_a: &TestCertificate,
+    certificate_b: &TestCertificate,
+) -> (
+    SocketAddr,
+    SocketAddr,
+    mpsc::UnboundedReceiver<RequestHead>,
+    TaskGuard,
+    HttpsRook,
+) {
+    let (upstream, request_rx, upstream_task) = spawn_recording_upstream().await;
+    let http_addr = free_addr().await;
+    let https_addr = free_addr().await;
+    let input = format!(
+        r#"
+[server]
+listen = "{http_addr}"
+https_listen = "{https_addr}"
+header_read_timeout = 1
+request_timeout = 2
+upstream_connect_timeout = 1
+idle_timeout = 1
+websocket_idle_timeout = 2
+websocket_max_lifetime = 5
+shutdown_drain = 1
+
+[[sites]]
+hosts = ["example.com"]
+tls_cert = "{cert_a}"
+tls_key = "{key_a}"
+require_client_certificate = true
+client_ca_file = "{ca_file}"
+
+[[sites.routes]]
+prefix = "/"
+upstreams = ["http://{upstream}"]
+
+[[sites]]
+hosts = ["b.example.com"]
+tls_cert = "{cert_b}"
+tls_key = "{key_b}"
+
+[[sites.routes]]
+prefix = "/"
+upstreams = ["http://{upstream}"]
+"#,
+        cert_a = certificate_a.cert_path.display(),
+        key_a = certificate_a.key_path.display(),
+        ca_file = ca.cert_path.display(),
+        cert_b = certificate_b.cert_path.display(),
+        key_b = certificate_b.key_path.display(),
+    );
+    let config = Config::parse(&input).unwrap();
+    let task = tokio::spawn(async move {
+        server::run(config).await.unwrap();
+    });
+    for addr in [http_addr, https_addr] {
+        let deadline = Instant::now() + IO_TIMEOUT;
+        loop {
+            assert!(
+                !task.is_finished(),
+                "Rook exited before listening on {addr}"
+            );
+            if let Ok(Ok(stream)) =
+                timeout(Duration::from_millis(50), TcpStream::connect(addr)).await
+            {
+                drop(stream);
+                break;
+            }
+            assert!(Instant::now() < deadline, "Rook did not listen on {addr}");
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+    let rook = HttpsRook {
+        http_addr,
+        https_addr,
+        _task: TaskGuard(task),
+    };
+    (
+        rook.http_addr,
+        rook.https_addr,
+        request_rx,
+        upstream_task,
+        rook,
+    )
+}
+
+fn assert_no_upstream_request(request_rx: &mut mpsc::UnboundedReceiver<RequestHead>) {
+    // Give any wrongly-proxied request a short window to appear.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        request_rx.try_recv().is_err(),
+        "a refused request must never reach the upstream"
+    );
+}
+
+#[tokio::test]
+async fn request_without_sni_to_client_auth_site_is_refused() {
+    let ca = TestClientCa::generate();
+    let certificate = TestCertificate::generate("example.com");
+    let (upstream, mut request_rx, _upstream_task) = spawn_recording_upstream().await;
+    let rook = spawn_https_rook_site(upstream, &certificate, "", &client_cert_settings(&ca)).await;
+    // A connection without a server name never reaches HTTP at all:
+    // the certificate resolver has no name to map, so the handshake
+    // fails before any request (curl's exit 35 is the SSL error). The
+    // request-time rule is the backstop if that ever changes.
+    let (status, output) = curl_without_sni(rook.https_addr, &["-i".to_owned()]).await;
+    assert!(
+        status != Some(0) && !output.contains("HTTP/"),
+        "a no-SNI connection must not reach HTTP, status={status:?} got: {output}"
+    );
+    assert_no_upstream_request(&mut request_rx);
+}
+
+#[tokio::test]
+async fn request_without_sni_with_a_client_certificate_is_still_refused() {
+    let ca = TestClientCa::generate();
+    let client = ca.issue("example.com");
+    let certificate = TestCertificate::generate("example.com");
+    let (upstream, mut request_rx, _upstream_task) = spawn_recording_upstream().await;
+    let rook = spawn_https_rook_site(upstream, &certificate, "", &client_cert_settings(&ca)).await;
+    // The default configuration never requests the certificate, so it
+    // is never verified and cannot count as proof.
+    let (status, output) = curl_without_sni(
+        rook.https_addr,
+        &[
+            "-i".to_owned(),
+            "--cert".to_owned(),
+            client.cert_path.display().to_string(),
+            "--key".to_owned(),
+            client.key_path.display().to_string(),
+        ],
+    )
+    .await;
+    assert!(
+        status != Some(0) && !output.contains("HTTP/"),
+        "an unrequested client certificate must not unlock the site, status={status:?} got: {output}"
+    );
+    assert_no_upstream_request(&mut request_rx);
+}
+
+#[tokio::test]
+async fn plain_http_request_to_client_auth_site_is_refused() {
+    let ca = TestClientCa::generate();
+    let certificate = TestCertificate::generate("example.com");
+    let (upstream, mut request_rx, _upstream_task) = spawn_recording_upstream().await;
+    let rook = spawn_https_rook_site(upstream, &certificate, "", &client_cert_settings(&ca)).await;
+    let response = send_request(
+        rook.http_addr,
+        "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(response.status, 421);
+    assert_no_upstream_request(&mut request_rx);
+}
+
+#[tokio::test]
+async fn other_sites_sni_with_client_auth_host_is_refused_http1_and_http2() {
+    let ca = TestClientCa::generate();
+    let certificate_a = TestCertificate::generate("example.com");
+    let certificate_b = TestCertificate::generate("b.example.com");
+    let (_http_addr, https_addr, mut request_rx, _upstream, _rook) =
+        spawn_two_site_client_auth_rook(&ca, &certificate_a, &certificate_b).await;
+
+    // HTTP/1.1: handshake for b.example.com (no client auth), request
+    // for example.com.
+    let config = tls_client_config(&[&certificate_b], TLS13_VERSIONS, &[b"http/1.1"]);
+    let response = send_tls_http1(
+        https_addr,
+        "b.example.com",
+        config,
+        "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(response.status, 421);
+
+    // HTTP/2: same connection-level mismatch, second protocol.
+    let config = tls_client_config(&[&certificate_b], TLS13_VERSIONS, &[b"h2"]);
+    let stream = timeout(IO_TIMEOUT, connect_tls(https_addr, "b.example.com", config))
+        .await
+        .unwrap()
+        .unwrap();
+    let (mut sender, connection) = hyper::client::conn::http2::handshake::<_, _, Empty<Bytes>>(
+        TokioExecutor::new(),
+        TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    let connection_task = tokio::spawn(async move {
+        connection.await.unwrap();
+    });
+    let _connection_task = TaskGuard(connection_task);
+    let request = hyper::Request::builder()
+        .method("GET")
+        .uri("https://example.com/")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let response = timeout(IO_TIMEOUT, sender.send_request(request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), 421);
+
+    assert_no_upstream_request(&mut request_rx);
+}
+
+#[tokio::test]
+async fn site_without_client_auth_is_served_normally_on_the_shared_listener() {
+    let ca = TestClientCa::generate();
+    let certificate_a = TestCertificate::generate("example.com");
+    let certificate_b = TestCertificate::generate("b.example.com");
+    let (_http_addr, https_addr, _request_rx, _upstream, _rook) =
+        spawn_two_site_client_auth_rook(&ca, &certificate_a, &certificate_b).await;
+    let config = tls_client_config(&[&certificate_b], TLS13_VERSIONS, &[b"http/1.1"]);
+    let response = send_tls_http1(
+        https_addr,
+        "b.example.com",
+        config,
+        "GET / HTTP/1.1\r\nHost: b.example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(response.status, 200);
+}
+
+/// Two protected sites with different CAs on one listener; returns
+/// (https_addr, upstream guard, rook).
+async fn spawn_two_protected_sites_rook(
+    ca1: &TestClientCa,
+    ca2: &TestClientCa,
+    certificate_a: &TestCertificate,
+    certificate_c: &TestCertificate,
+) -> (SocketAddr, TaskGuard, HttpsRook) {
+    let (upstream, upstream_task) = spawn_identity_upstream("ok").await;
+    let http_addr = free_addr().await;
+    let https_addr = free_addr().await;
+    let input = format!(
+        r#"
+[server]
+listen = "{http_addr}"
+https_listen = "{https_addr}"
+header_read_timeout = 1
+request_timeout = 2
+upstream_connect_timeout = 1
+idle_timeout = 1
+websocket_idle_timeout = 2
+websocket_max_lifetime = 5
+shutdown_drain = 1
+
+[[sites]]
+hosts = ["example.com"]
+tls_cert = "{cert_a}"
+tls_key = "{key_a}"
+require_client_certificate = true
+client_ca_file = "{ca1_file}"
+
+[[sites.routes]]
+prefix = "/"
+upstreams = ["http://{upstream}"]
+
+[[sites]]
+hosts = ["c.example.com"]
+tls_cert = "{cert_c}"
+tls_key = "{key_c}"
+require_client_certificate = true
+client_ca_file = "{ca2_file}"
+
+[[sites.routes]]
+prefix = "/"
+upstreams = ["http://{upstream}"]
+"#,
+        cert_a = certificate_a.cert_path.display(),
+        key_a = certificate_a.key_path.display(),
+        ca1_file = ca1.cert_path.display(),
+        cert_c = certificate_c.cert_path.display(),
+        key_c = certificate_c.key_path.display(),
+        ca2_file = ca2.cert_path.display(),
+    );
+    let config = Config::parse(&input).unwrap();
+    let task = tokio::spawn(async move {
+        server::run(config).await.unwrap();
+    });
+    for addr in [http_addr, https_addr] {
+        let deadline = Instant::now() + IO_TIMEOUT;
+        loop {
+            assert!(
+                !task.is_finished(),
+                "Rook exited before listening on {addr}"
+            );
+            if let Ok(Ok(stream)) =
+                timeout(Duration::from_millis(50), TcpStream::connect(addr)).await
+            {
+                drop(stream);
+                break;
+            }
+            assert!(Instant::now() < deadline, "Rook did not listen on {addr}");
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+    let rook = HttpsRook {
+        http_addr,
+        https_addr,
+        _task: TaskGuard(task),
+    };
+    (rook.https_addr, upstream_task, rook)
+}
+
+#[tokio::test]
+async fn client_certificate_from_one_protected_site_does_not_unlock_the_other() {
+    let ca1 = TestClientCa::generate();
+    let ca2 = TestClientCa::generate();
+    let client_for_c = ca2.issue("example.com");
+    let client_for_a = ca1.issue("c.example.com");
+    let certificate_a = TestCertificate::generate("example.com");
+    let certificate_c = TestCertificate::generate("c.example.com");
+    let (https_addr, _upstream, _rook) =
+        spawn_two_protected_sites_rook(&ca1, &ca2, &certificate_a, &certificate_c).await;
+
+    // C's CA-signed client certificate presented to A must be refused.
+    let config = tls_client_config_with_client_cert(
+        &[&certificate_a],
+        TLS13_VERSIONS,
+        &[b"http/1.1"],
+        &client_for_c,
+    );
+    assert_client_auth_refused(https_addr, config).await;
+
+    // And A's on C.
+    let config = tls_client_config_with_client_cert(
+        &[&certificate_c],
+        TLS13_VERSIONS,
+        &[b"http/1.1"],
+        &client_for_a,
+    );
+    let stream = timeout(IO_TIMEOUT, connect_tls(https_addr, "c.example.com", config))
+        .await
+        .unwrap();
+    assert!(
+        stream.is_err() || {
+            let mut stream = stream.unwrap();
+            let _ = stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: c.example.com\r\nConnection: close\r\n\r\n")
+                .await;
+            let mut body = Vec::new();
+            let read = timeout(IO_TIMEOUT, stream.read_to_end(&mut body)).await;
+            read.is_ok() && !body.starts_with(b"HTTP/")
+        }
+    );
+
+    // Sanity: each site's own CA-signed certificate is served.
+    let client_ok = ca1.issue("example.com");
+    let config = tls_client_config_with_client_cert(
+        &[&certificate_a],
+        TLS13_VERSIONS,
+        &[b"http/1.1"],
+        &client_ok,
+    );
+    let response = send_tls_http1(
+        https_addr,
+        "example.com",
+        config,
+        "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(response.status, 200);
+}
+
+#[tokio::test]
+async fn uppercase_and_trailing_dot_sni_still_match_the_client_auth_host() {
+    let ca = TestClientCa::generate();
+    let client = ca.issue("example.com");
+    let (certificate, rook, _upstream) = spawn_client_auth_rook(&ca).await;
+    // curl sends the --resolve name as SNI verbatim: uppercase with a
+    // trailing dot must be normalized to the same host, so a valid
+    // certificate is served and a wrong one is refused.
+    let port = rook.https_addr.port();
+    let resolve = format!("EXAMPLE.COM.:{port}:127.0.0.1");
+    let output = tokio::process::Command::new("curl")
+        .args([
+            "-ski",
+            "--max-time",
+            "5",
+            "--resolve",
+            &resolve,
+            "--cacert",
+            &certificate.cert_path.display().to_string(),
+            "--cert",
+            &client.cert_path.display().to_string(),
+            "--key",
+            &client.key_path.display().to_string(),
+            "https://EXAMPLE.COM./",
+        ])
+        .output()
+        .await
+        .expect("curl failed to spawn");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("HTTP/") && stdout.contains("200"),
+        "uppercase/trailing-dot SNI with a valid certificate must be served, status={:?} stdout={} stderr={}",
+        output.status.code(),
+        stdout,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

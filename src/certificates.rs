@@ -114,6 +114,8 @@ pub enum CertificateError {
         #[source]
         source: io::Error,
     },
+    #[error("could not parse the client CA file {path}: {message}")]
+    ParseClientCa { path: PathBuf, message: String },
     #[error("client CA file {path} contains no certificates")]
     EmptyClientCa { path: PathBuf },
     #[error("could not build the client-certificate verifier for {path}: {message}")]
@@ -130,14 +132,25 @@ pub fn acme_certificate_paths(site: &SiteConfig) -> Option<(PathBuf, PathBuf)> {
 /// build the verifier. The file must contain at least one certificate;
 /// verification itself (chain to these roots, expiry, signatures) is
 /// webpki's, exactly as rustls' own client-auth support does it.
+fn ca_file_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+}
+
 fn build_client_verifier(path: &Path) -> Result<Arc<dyn ClientCertVerifier>, CertificateError> {
     let file = File::open(path).map_err(|source| CertificateError::ReadClientCa {
         path: path.to_path_buf(),
         source,
     })?;
+    // Strict: a malformed block in the bundle must fail the load, not
+    // silently narrow the accepted CAs.
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_reader_iter(BufReader::new(file))
-        .filter_map(Result::ok)
-        .collect();
+        .collect::<Result<_, _>>()
+        .map_err(|error| CertificateError::ParseClientCa {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        })?;
     if certs.is_empty() {
         return Err(CertificateError::EmptyClientCa {
             path: path.to_path_buf(),
@@ -208,6 +221,10 @@ struct ClientCertSource {
     site: usize,
     hosts: Vec<String>,
     path: PathBuf,
+    /// The CA file's modification time at the last successful load;
+    /// reload skips the rebuild when it has not changed (rebuilding
+    /// every tick would log noise and drop the TLS session cache).
+    ca_file_stamp: Mutex<Option<SystemTime>>,
 }
 
 #[derive(Debug)]
@@ -325,6 +342,7 @@ impl CertificateStore {
             client_sources.push(ClientCertSource {
                 site: site_index,
                 hosts: site.hosts.iter().map(|h| normalize_host(h)).collect(),
+                ca_file_stamp: Mutex::new(ca_file_mtime(&path)),
                 path,
             });
         }
@@ -443,6 +461,16 @@ impl CertificateStore {
             }
         }
         for source in &self.client_sources {
+            let stamp = ca_file_mtime(&source.path);
+            {
+                let last = match source.ca_file_stamp.lock() {
+                    Ok(last) => last,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if *last == stamp {
+                    continue;
+                }
+            }
             match self.build_client_config(source) {
                 Ok(config) => {
                     let mut client_configs = match self.client_configs.write() {
@@ -452,6 +480,11 @@ impl CertificateStore {
                     for host in &source.hosts {
                         client_configs.insert(host.clone(), Arc::clone(&config));
                     }
+                    let mut last = match source.ca_file_stamp.lock() {
+                        Ok(last) => last,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    *last = stamp;
                     info!(site = source.site, "client CA file reloaded");
                 }
                 Err(error) => {
@@ -1094,5 +1127,18 @@ D0gQNmyHayjWoyvGpiGtQMHrGw==\n\
         let (solo_cert, solo_key) = write_pair(directory.path(), "solo", TEST_CERTIFICATE);
         let solo = load_certified_key(&solo_cert, &solo_key).unwrap();
         assert_eq!(solo.cert.len(), 1);
+    }
+
+    #[test]
+    fn malformed_client_ca_block_fails_the_load() {
+        let directory = tempfile::tempdir().unwrap();
+        let ca_path = directory.path().join("ca.pem");
+        std::fs::write(
+            &ca_path,
+            "-----BEGIN CERTIFICATE-----\nnot-pem\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let error = build_client_verifier(&ca_path).unwrap_err();
+        assert!(matches!(error, CertificateError::ParseClientCa { .. }));
     }
 }
