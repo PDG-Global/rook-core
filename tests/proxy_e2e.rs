@@ -5500,7 +5500,17 @@ async fn bad_client_ca_reload_keeps_enforcing_the_last_good_verifier() {
         .unwrap()
         {
             Ok(stream) => stream,
-            Err(_) => return,
+            Err(_) => {
+                // A handshake-level refusal counts as a refusal — but
+                // do not return: the loop must also confirm the valid
+                // certificate is still served.
+                no_cert_still_refused = true;
+                if valid_still_served {
+                    return;
+                }
+                sleep(Duration::from_millis(200)).await;
+                continue;
+            }
         };
         let _ = stream
             .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
