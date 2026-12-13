@@ -5696,4 +5696,26 @@ async fn deny_rules_match_the_legacy_api_block() {
         200,
         "unlisted path"
     );
+    // Case variants are denied (Caddy path matching folds case; Maya's
+    // acceptance probed these).
+    for path in ["/api/v1/Orders", "/API/v1/orders", "/api/v1/Payments/x"] {
+        assert_eq!(send(addr, "POST", path).await, 403, "case variant {path}");
+    }
+    // Dot-segment and encoded bypass forms never reach the matcher:
+    // normalize_path refuses them (400), so they cannot slip past the
+    // deny rule either.
+    for path in [
+        "/api/v1/payments/9/refund/../complete",
+        "/api%2Fv1%2Forders",
+        "/api/v1/payments/9/refund%2F..%2Fcomplete",
+    ] {
+        let status = send(addr, "POST", path).await;
+        assert!(
+            status == 400 || status == 403,
+            "bypass form {path} -> {status}"
+        );
+        assert_ne!(status, 200, "bypass form {path} reached upstream");
+    }
+    // The refund exception matches case-insensitively too.
+    assert_eq!(send(addr, "POST", "/api/v1/Payments/123/Refund").await, 200);
 }

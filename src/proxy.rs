@@ -780,19 +780,23 @@ struct Site {
     deny: Arc<[crate::config::DenyRuleConfig]>,
 }
 
-/// Caddy path-matcher semantics for deny rules: no `*` is an exact
-/// match; one `*` (anywhere) is a prefix+suffix match (`/a/b/*` covers
-/// `/a/b/c`; `/a/*/refund` covers `/a/9/refund`).
+/// Caddy path-matcher semantics for deny rules: ASCII-case-insensitive
+/// throughout; no `*` is an exact match; one `*` (anywhere) is a
+/// prefix+suffix match (`/a/b/*` covers `/a/b/c`; `/a/*/refund` covers
+/// `/a/9/refund`).
 fn deny_path_matches(pattern: &str, path: &str) -> bool {
+    // Case-insensitive throughout: Caddy's path matcher folds case,
+    // and these rules port Caddy blocks (the 2026-12-05 rCommerce
+    // acceptance probed upper-case variants).
     match pattern.split_once('*') {
         // The length guard stops the prefix and suffix overlapping
         // (`ab*ab` must not match `ab`).
         Some((prefix, suffix)) => {
             path.len() >= prefix.len() + suffix.len()
-                && path.starts_with(prefix)
-                && path.ends_with(suffix)
+                && path[..prefix.len()].eq_ignore_ascii_case(prefix)
+                && path[path.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
         }
-        None => path == pattern,
+        None => path.eq_ignore_ascii_case(pattern),
     }
 }
 
@@ -809,6 +813,10 @@ mod deny_matcher_tests {
         // The overlap guard: prefix and suffix must not share bytes.
         assert!(!deny_path_matches("ab*ab", "ab"));
         assert!(deny_path_matches("ab*ab", "abxab"));
+        // Case folds (Caddy parity, Ben #41 F1).
+        assert!(deny_path_matches("/a/b", "/A/B"));
+        assert!(deny_path_matches("/a/b/*", "/A/B/c"));
+        assert!(deny_path_matches("/a/*/refund", "/A/9/REFUND"));
     }
 }
 
