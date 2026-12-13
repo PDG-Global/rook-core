@@ -791,10 +791,16 @@ fn deny_path_matches(pattern: &str, path: &str) -> bool {
     match pattern.split_once('*') {
         // The length guard stops the prefix and suffix overlapping
         // (`ab*ab` must not match `ab`).
+        // Compare as bytes: a `&str` slice panics when the cut lands
+        // inside a multi-byte character (non-ASCII request path), which
+        // a remote client controls. Byte slices have no such rule and
+        // `eq_ignore_ascii_case` folds ASCII case byte-wise (config
+        // validation keeps patterns ASCII-compatible).
         Some((prefix, suffix)) => {
-            path.len() >= prefix.len() + suffix.len()
-                && path[..prefix.len()].eq_ignore_ascii_case(prefix)
-                && path[path.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+            let pb = path.as_bytes();
+            pb.len() >= prefix.len() + suffix.len()
+                && pb[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+                && pb[pb.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
         }
         None => path.eq_ignore_ascii_case(pattern),
     }
@@ -817,6 +823,12 @@ mod deny_matcher_tests {
         assert!(deny_path_matches("/a/b", "/A/B"));
         assert!(deny_path_matches("/a/b/*", "/A/B/c"));
         assert!(deny_path_matches("/a/*/refund", "/A/9/REFUND"));
+        // Non-ASCII paths straddling the cut must not panic (F2).
+        assert!(deny_path_matches("/a/*", "/a/é/ü"));
+        assert!(!deny_path_matches("/a/b/*", "/a/é"));
+        assert!(deny_path_matches("/a/*/é", "/a/x/é"));
+        // Folding is ASCII-only: É does not fold to é.
+        assert!(!deny_path_matches("/a/*/é", "/a/x/É"));
     }
 }
 
