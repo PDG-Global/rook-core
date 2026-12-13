@@ -1,0 +1,28 @@
+name: license-headers
+
+# Every tracked source file (*.rs, *.sh) must carry the AGPL header block:
+# the SPDX line and the "This file is part of Rook." line. Comments-only
+# check; it fails when either line is missing.
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions: read-all
+
+jobs:
+  headers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: check AGPL header in every source file
+        run: |
+          missing=0
+          while IFS= read -r f; do
+            grep -q "SPDX-License-Identifier: AGPL-3.0-or-later" "$f" || { echo "::error::missing SPDX line: $f"; missing=1; }
+            grep -q "This file is part of Rook\." "$f" || { echo "::error::missing product line: $f"; missing=1; }
+          done < <(git ls-files '*.rs' '*.sh')
+          if [ "$missing" -ne 0 ]; then
+            echo "Add the standard AGPL header block to the files above." >&2
+            exit 1
+          fi
