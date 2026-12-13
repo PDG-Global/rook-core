@@ -5627,3 +5627,73 @@ async fn client_ca_rotation_with_preserved_mtime_is_not_missed() {
         sleep(Duration::from_millis(200)).await;
     }
 }
+
+/// Deny rules: a configured method+path block answers 403 before any
+/// upstream contact, with its exception paths passing through. The
+/// rule below is the rCommerce 2026-12-05 incident block verbatim —
+/// this test is the parity regression for the Caddy-to-rook cutover.
+#[tokio::test]
+async fn deny_rules_match_the_legacy_api_block() {
+    let (upstream, _guard) = spawn_identity_upstream("ok").await;
+    let server = spawn_rook_site(
+        &[upstream],
+        "",
+        r#"deny = [{ methods = ["POST", "PUT", "PATCH"], paths = ["/api/v1/orders", "/api/v1/orders/", "/api/v1/payments", "/api/v1/payments/", "/api/v1/payments/*", "/api/v1/payment-methods", "/api/v1/payment-methods/", "/api/v1/webhooks/mock", "/api/v1/webhooks/mock/"], except_paths = ["/api/v1/payments/*/refund", "/api/v1/payments/*/refund/"] }]"#,
+        "",
+    )
+    .await;
+    async fn send(addr: SocketAddr, method: &str, path: &str) -> u16 {
+        send_request(
+            addr,
+            &format!("{method} {path} HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        )
+        .await
+        .status
+    }
+    let addr = server.addr;
+    // Every listed path, every listed method: 403.
+    for path in [
+        "/api/v1/orders",
+        "/api/v1/orders/",
+        "/api/v1/payments",
+        "/api/v1/payments/",
+        "/api/v1/payments/123",
+        "/api/v1/payment-methods",
+        "/api/v1/payment-methods/",
+        "/api/v1/webhooks/mock",
+        "/api/v1/webhooks/mock/",
+    ] {
+        for method in ["POST", "PUT", "PATCH"] {
+            assert_eq!(
+                send(addr, method, path).await,
+                403,
+                "{method} {path} must be denied"
+            );
+        }
+    }
+    // The refund exceptions pass through to the upstream (200), on the
+    // same methods.
+    for path in [
+        "/api/v1/payments/123/refund",
+        "/api/v1/payments/123/refund/",
+    ] {
+        assert_eq!(
+            send(addr, "POST", path).await,
+            200,
+            "refund exception {path}"
+        );
+    }
+    // GET is not a listed method: passes everywhere, including the
+    // denied paths.
+    assert_eq!(
+        send(addr, "GET", "/api/v1/orders").await,
+        200,
+        "GET is not denied"
+    );
+    // Unlisted paths pass.
+    assert_eq!(
+        send(addr, "POST", "/api/v1/products").await,
+        200,
+        "unlisted path"
+    );
+}

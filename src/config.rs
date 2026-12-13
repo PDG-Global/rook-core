@@ -192,6 +192,23 @@ pub struct SiteConfig {
     /// (validated against [`crate::proxy::DISCLOSURE_HEADERS`]). Empty
     /// strips them all, which is the default.
     pub preserve_upstream_headers: Vec<String>,
+    /// Request deny rules (method + path matcher with exceptions):
+    /// matching requests get a 403 before any routing or upstream
+    /// contact. Defense-in-depth blocks live here (e.g. an incident's
+    /// legacy-API block).
+    pub deny: Vec<DenyRuleConfig>,
+}
+
+/// One request deny rule: a request whose method is in `methods` and
+/// whose path matches any of `paths` is refused with 403, unless the
+/// path matches any of `except_paths`. Path entries are exact, or a
+/// prefix match when they end in `/*` (Caddy path-matcher semantics:
+/// `/a/b` exact, `/a/b/*` prefix).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DenyRuleConfig {
+    pub methods: Vec<String>,
+    pub paths: Vec<String>,
+    pub except_paths: Vec<String>,
 }
 
 /// Per-site strike/ban rules (plan §6). `None` disables the tracker for
@@ -588,6 +605,15 @@ struct RawSiteConfig {
     routes: Vec<RawRouteConfig>,
     strikes: Option<RawStrikeRulesConfig>,
     preserve_upstream_headers: Vec<String>,
+    deny: Vec<RawDenyRuleConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawDenyRuleConfig {
+    methods: Vec<String>,
+    paths: Vec<String>,
+    except_paths: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1146,6 +1172,78 @@ fn parse_site(
         None => StrikeRulesConfig::default(),
     };
 
+    let mut deny = Vec::with_capacity(raw.deny.len());
+    for (i, rule) in raw.deny.iter().enumerate() {
+        let base = format!("sites[{site_index}].deny[{i}]");
+        if rule.methods.is_empty() {
+            return Err(validation(
+                format!("{base}.methods"),
+                "must list at least one method; an empty list would never match",
+            ));
+        }
+        if rule.paths.is_empty() {
+            return Err(validation(
+                format!("{base}.paths"),
+                "must list at least one path; an empty list would never match",
+            ));
+        }
+        let mut methods = Vec::with_capacity(rule.methods.len());
+        for (j, method) in rule.methods.iter().enumerate() {
+            let upper = method.to_ascii_uppercase();
+            if upper.bytes().any(|b| !b.is_ascii_uppercase()) {
+                return Err(validation(
+                    format!("{base}.methods[{j}]"),
+                    format!("{method:?} is not an HTTP method token"),
+                ));
+            }
+            methods.push(upper);
+        }
+        let check_path = |value: &str, field: String| -> Result<String, ConfigError> {
+            // At most one `*` (prefix+suffix matcher), absolute path,
+            // no query or fragment; each concrete segment must
+            // normalize the way request paths do.
+            if value.matches('*').count() > 1 {
+                return Err(validation(
+                    field,
+                    "supports at most one '*' wildcard".to_string(),
+                ));
+            }
+            let (prefix, suffix) = match value.split_once('*') {
+                Some((pre, post)) => (pre, post),
+                None => (value, ""),
+            };
+            for segment in [prefix, suffix] {
+                let body = segment.strip_suffix('/').unwrap_or(segment);
+                if body.is_empty() {
+                    continue;
+                }
+                if !body.starts_with('/') || body.contains('?') || body.contains('#') {
+                    return Err(validation(
+                        field,
+                        "must be an absolute path without query or fragment".to_string(),
+                    ));
+                }
+                crate::path::normalize_path(body).map_err(|_| {
+                    validation(field.clone(), "is not a normalizable path".to_string())
+                })?;
+            }
+            Ok(value.to_string())
+        };
+        let mut paths = Vec::with_capacity(rule.paths.len());
+        for (j, value) in rule.paths.iter().enumerate() {
+            paths.push(check_path(value, format!("{base}.paths[{j}]"))?);
+        }
+        let mut except_paths = Vec::with_capacity(rule.except_paths.len());
+        for (j, value) in rule.except_paths.iter().enumerate() {
+            except_paths.push(check_path(value, format!("{base}.except_paths[{j}]"))?);
+        }
+        deny.push(DenyRuleConfig {
+            methods,
+            paths,
+            except_paths,
+        });
+    }
+
     let mut preserve_upstream_headers = Vec::with_capacity(raw.preserve_upstream_headers.len());
     for (i, name) in raw.preserve_upstream_headers.iter().enumerate() {
         // The list exists to exempt a header from the disclosure strip,
@@ -1175,6 +1273,7 @@ fn parse_site(
         routes,
         strikes,
         preserve_upstream_headers,
+        deny,
     })
 }
 

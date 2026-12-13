@@ -802,6 +802,7 @@ PBU0gcD3kQT2VvHSYVcBmgMTfj5wcNOajJLtTQfhA5bdHDnZ2u5586JTMyuM7va5\n\
             routes: Vec::new(),
             strikes: crate::config::StrikeRulesConfig::default(),
             preserve_upstream_headers: Vec::new(),
+            deny: Vec::new(),
         }
     }
 

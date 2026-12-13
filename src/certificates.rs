@@ -967,6 +967,7 @@ D0gQNmyHayjWoyvGpiGtQMHrGw==\n\
             routes: vec![],
             strikes: crate::config::StrikeRulesConfig::default(),
             preserve_upstream_headers: vec![],
+            deny: Vec::new(),
         }
     }
 
@@ -1017,6 +1018,7 @@ D0gQNmyHayjWoyvGpiGtQMHrGw==\n\
             strikes: crate::config::StrikeRulesConfig::default(),
             routes: vec![],
             preserve_upstream_headers: vec![],
+            deny: Vec::new(),
         };
         let certificate_path = directory.path().join("example.com/current/cert.pem");
         let key_path = directory.path().join("example.com/current/key.pem");

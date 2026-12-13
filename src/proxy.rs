@@ -775,6 +775,41 @@ struct Site {
     trap_paths: std::collections::HashSet<String>,
     /// Disclosure headers this site chose to keep (config-validated).
     preserve_upstream: Arc<[http::HeaderName]>,
+    /// Request deny rules (config-validated): method + path matcher
+    /// with exceptions, answered 403 before routing or upstream.
+    deny: Arc<[crate::config::DenyRuleConfig]>,
+}
+
+/// Caddy path-matcher semantics for deny rules: no `*` is an exact
+/// match; one `*` (anywhere) is a prefix+suffix match (`/a/b/*` covers
+/// `/a/b/c`; `/a/*/refund` covers `/a/9/refund`).
+fn deny_path_matches(pattern: &str, path: &str) -> bool {
+    match pattern.split_once('*') {
+        // The length guard stops the prefix and suffix overlapping
+        // (`ab*ab` must not match `ab`).
+        Some((prefix, suffix)) => {
+            path.len() >= prefix.len() + suffix.len()
+                && path.starts_with(prefix)
+                && path.ends_with(suffix)
+        }
+        None => path == pattern,
+    }
+}
+
+#[cfg(test)]
+mod deny_matcher_tests {
+    #[test]
+    fn deny_path_matcher_semantics() {
+        use super::deny_path_matches;
+        assert!(deny_path_matches("/a/b", "/a/b"));
+        assert!(!deny_path_matches("/a/b", "/a/b/c"));
+        assert!(deny_path_matches("/a/b/*", "/a/b/c"));
+        assert!(deny_path_matches("/a/*/refund", "/a/9/refund"));
+        assert!(!deny_path_matches("/a/*/refund", "/a/9/cancel"));
+        // The overlap guard: prefix and suffix must not share bytes.
+        assert!(!deny_path_matches("ab*ab", "ab"));
+        assert!(deny_path_matches("ab*ab", "abxab"));
+    }
 }
 
 struct Route {
@@ -924,6 +959,7 @@ impl AppState {
                     // names, so this parse cannot fail.
                     .map(|name| http::HeaderName::from_bytes(name.as_bytes()).unwrap())
                     .collect(),
+                deny: site_config.deny.clone().into(),
             });
             for host in &site_config.hosts {
                 sites.insert(host.clone(), Arc::clone(&site));
@@ -1246,6 +1282,23 @@ impl AppState {
         {
             tracker.strike(client_ip, crate::strike::StrikeReason::TrapPath);
             return Err(ProxyError::NotFound);
+        }
+        // Configured deny rules: refused before any route, static file
+        // or upstream contact (incident-derived defense-in-depth blocks
+        // live in config, not code).
+        let method = request.method().as_str();
+        for rule in site.deny.iter() {
+            if !rule.methods.iter().any(|m| m == method) {
+                continue;
+            }
+            let denied = rule.paths.iter().any(|p| deny_path_matches(p, &path));
+            let excepted = rule
+                .except_paths
+                .iter()
+                .any(|p| deny_path_matches(p, &path));
+            if denied && !excepted {
+                return Ok(text_response(StatusCode::FORBIDDEN, String::new()));
+            }
         }
         if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/")
             && !token.is_empty()
