@@ -202,8 +202,8 @@ pub struct SiteConfig {
 /// One request deny rule: a request whose method is in `methods` and
 /// whose path matches any of `paths` is refused with 403, unless the
 /// path matches any of `except_paths`. Path entries are exact, or a
-/// prefix match when they end in `/*` (Caddy path-matcher semantics:
-/// `/a/b` exact, `/a/b/*` prefix).
+/// prefix+suffix match with one `*` anywhere (Caddy path-matcher
+/// semantics: `/a/b` exact, `/a/b/*` prefix, `/a/*/refund` middle).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DenyRuleConfig {
     pub methods: Vec<String>,

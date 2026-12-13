@@ -1283,9 +1283,17 @@ impl AppState {
             tracker.strike(client_ip, crate::strike::StrikeReason::TrapPath);
             return Err(ProxyError::NotFound);
         }
+        if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/")
+            && !token.is_empty()
+            && !token.contains('/')
+            && let Some(authorization) = self.acme_challenges.get(&host.name, token)
+        {
+            return Ok(text_response(StatusCode::OK, authorization));
+        }
         // Configured deny rules: refused before any route, static file
         // or upstream contact (incident-derived defense-in-depth blocks
-        // live in config, not code).
+        // live in config, not code). They run after the ACME-challenge
+        // check above so a careless deny rule can never break renewal.
         let method = request.method().as_str();
         for rule in site.deny.iter() {
             if !rule.methods.iter().any(|m| m == method) {
@@ -1299,13 +1307,6 @@ impl AppState {
             if denied && !excepted {
                 return Ok(text_response(StatusCode::FORBIDDEN, String::new()));
             }
-        }
-        if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/")
-            && !token.is_empty()
-            && !token.contains('/')
-            && let Some(authorization) = self.acme_challenges.get(&host.name, token)
-        {
-            return Ok(text_response(StatusCode::OK, authorization));
         }
         // A site that requires client certificates may only be served
         // when this connection's handshake verified one for this host.
