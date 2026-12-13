@@ -5627,3 +5627,95 @@ async fn client_ca_rotation_with_preserved_mtime_is_not_missed() {
         sleep(Duration::from_millis(200)).await;
     }
 }
+
+/// Deny rules: a configured method+path block answers 403 before any
+/// upstream contact, with its exception paths passing through. The
+/// rule below is the rCommerce 2026-12-05 incident block verbatim —
+/// this test is the parity regression for the Caddy-to-rook cutover.
+#[tokio::test]
+async fn deny_rules_match_the_legacy_api_block() {
+    let (upstream, _guard) = spawn_identity_upstream("ok").await;
+    let server = spawn_rook_site(
+        &[upstream],
+        "",
+        r#"deny = [{ methods = ["POST", "PUT", "PATCH"], paths = ["/api/v1/orders", "/api/v1/orders/", "/api/v1/payments", "/api/v1/payments/", "/api/v1/payments/*", "/api/v1/payment-methods", "/api/v1/payment-methods/", "/api/v1/webhooks/mock", "/api/v1/webhooks/mock/"], except_paths = ["/api/v1/payments/*/refund", "/api/v1/payments/*/refund/"] }]"#,
+        "",
+    )
+    .await;
+    async fn send(addr: SocketAddr, method: &str, path: &str) -> u16 {
+        send_request(
+            addr,
+            &format!("{method} {path} HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        )
+        .await
+        .status
+    }
+    let addr = server.addr;
+    // Every listed path, every listed method: 403.
+    for path in [
+        "/api/v1/orders",
+        "/api/v1/orders/",
+        "/api/v1/payments",
+        "/api/v1/payments/",
+        "/api/v1/payments/123",
+        "/api/v1/payment-methods",
+        "/api/v1/payment-methods/",
+        "/api/v1/webhooks/mock",
+        "/api/v1/webhooks/mock/",
+    ] {
+        for method in ["POST", "PUT", "PATCH"] {
+            assert_eq!(
+                send(addr, method, path).await,
+                403,
+                "{method} {path} must be denied"
+            );
+        }
+    }
+    // The refund exceptions pass through to the upstream (200), on the
+    // same methods.
+    for path in [
+        "/api/v1/payments/123/refund",
+        "/api/v1/payments/123/refund/",
+    ] {
+        assert_eq!(
+            send(addr, "POST", path).await,
+            200,
+            "refund exception {path}"
+        );
+    }
+    // GET is not a listed method: passes everywhere, including the
+    // denied paths.
+    assert_eq!(
+        send(addr, "GET", "/api/v1/orders").await,
+        200,
+        "GET is not denied"
+    );
+    // Unlisted paths pass.
+    assert_eq!(
+        send(addr, "POST", "/api/v1/products").await,
+        200,
+        "unlisted path"
+    );
+    // Case variants are denied (Caddy path matching folds case; Maya's
+    // acceptance probed these).
+    for path in ["/api/v1/Orders", "/API/v1/orders", "/api/v1/Payments/x"] {
+        assert_eq!(send(addr, "POST", path).await, 403, "case variant {path}");
+    }
+    // Dot-segment and encoded bypass forms never reach the matcher:
+    // normalize_path refuses them (400), so they cannot slip past the
+    // deny rule either.
+    for path in [
+        "/api/v1/payments/9/refund/../complete",
+        "/api%2Fv1%2Forders",
+        "/api/v1/payments/9/refund%2F..%2Fcomplete",
+    ] {
+        let status = send(addr, "POST", path).await;
+        assert!(
+            status == 400 || status == 403,
+            "bypass form {path} -> {status}"
+        );
+        assert_ne!(status, 200, "bypass form {path} reached upstream");
+    }
+    // The refund exception matches case-insensitively too.
+    assert_eq!(send(addr, "POST", "/api/v1/Payments/123/Refund").await, 200);
+}

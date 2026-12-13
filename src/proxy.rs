@@ -775,6 +775,61 @@ struct Site {
     trap_paths: std::collections::HashSet<String>,
     /// Disclosure headers this site chose to keep (config-validated).
     preserve_upstream: Arc<[http::HeaderName]>,
+    /// Request deny rules (config-validated): method + path matcher
+    /// with exceptions, answered 403 before routing or upstream.
+    deny: Arc<[crate::config::DenyRuleConfig]>,
+}
+
+/// Caddy path-matcher semantics for deny rules: ASCII-case-insensitive
+/// throughout; no `*` is an exact match; one `*` (anywhere) is a
+/// prefix+suffix match (`/a/b/*` covers `/a/b/c`; `/a/*/refund` covers
+/// `/a/9/refund`).
+fn deny_path_matches(pattern: &str, path: &str) -> bool {
+    // Case-insensitive throughout: Caddy's path matcher folds case,
+    // and these rules port Caddy blocks (the 2026-12-05 rCommerce
+    // acceptance probed upper-case variants).
+    match pattern.split_once('*') {
+        // The length guard stops the prefix and suffix overlapping
+        // (`ab*ab` must not match `ab`).
+        // Compare as bytes: a `&str` slice panics when the cut lands
+        // inside a multi-byte character (non-ASCII request path), which
+        // a remote client controls. Byte slices have no such rule and
+        // `eq_ignore_ascii_case` folds ASCII case byte-wise (config
+        // validation keeps patterns ASCII-compatible).
+        Some((prefix, suffix)) => {
+            let pb = path.as_bytes();
+            pb.len() >= prefix.len() + suffix.len()
+                && pb[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+                && pb[pb.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+        }
+        None => path.eq_ignore_ascii_case(pattern),
+    }
+}
+
+#[cfg(test)]
+mod deny_matcher_tests {
+    #[test]
+    fn deny_path_matcher_semantics() {
+        use super::deny_path_matches;
+        assert!(deny_path_matches("/a/b", "/a/b"));
+        assert!(!deny_path_matches("/a/b", "/a/b/c"));
+        assert!(deny_path_matches("/a/b/*", "/a/b/c"));
+        assert!(deny_path_matches("/a/*/refund", "/a/9/refund"));
+        assert!(!deny_path_matches("/a/*/refund", "/a/9/cancel"));
+        // The overlap guard: prefix and suffix must not share bytes.
+        assert!(!deny_path_matches("ab*ab", "ab"));
+        assert!(deny_path_matches("ab*ab", "abxab"));
+        // Case folds (Caddy parity, Ben #41 F1).
+        assert!(deny_path_matches("/a/b", "/A/B"));
+        assert!(deny_path_matches("/a/b/*", "/A/B/c"));
+        assert!(deny_path_matches("/a/*/refund", "/A/9/REFUND"));
+        // Non-ASCII paths straddling the cut must not panic (F2).
+        assert!(deny_path_matches("/a/*", "/a/é/ü"));
+        assert!(!deny_path_matches("/a/b/*", "/a/é"));
+        assert!(deny_path_matches("/a/*/é", "/a/x/é"));
+        // Folding is ASCII-only: É does not fold to é.
+        assert!(!deny_path_matches("/a/*/é", "/a/x/É"));
+    }
 }
 
 struct Route {
@@ -924,6 +979,7 @@ impl AppState {
                     // names, so this parse cannot fail.
                     .map(|name| http::HeaderName::from_bytes(name.as_bytes()).unwrap())
                     .collect(),
+                deny: site_config.deny.clone().into(),
             });
             for host in &site_config.hosts {
                 sites.insert(host.clone(), Arc::clone(&site));
@@ -1253,6 +1309,24 @@ impl AppState {
             && let Some(authorization) = self.acme_challenges.get(&host.name, token)
         {
             return Ok(text_response(StatusCode::OK, authorization));
+        }
+        // Configured deny rules: refused before any route, static file
+        // or upstream contact (incident-derived defense-in-depth blocks
+        // live in config, not code). They run after the ACME-challenge
+        // check above so a careless deny rule can never break renewal.
+        let method = request.method().as_str();
+        for rule in site.deny.iter() {
+            if !rule.methods.iter().any(|m| m == method) {
+                continue;
+            }
+            let denied = rule.paths.iter().any(|p| deny_path_matches(p, &path));
+            let excepted = rule
+                .except_paths
+                .iter()
+                .any(|p| deny_path_matches(p, &path));
+            if denied && !excepted {
+                return Ok(text_response(StatusCode::FORBIDDEN, String::new()));
+            }
         }
         // A site that requires client certificates may only be served
         // when this connection's handshake verified one for this host.
