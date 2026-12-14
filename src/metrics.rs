@@ -105,6 +105,15 @@ struct Inner {
     connections_active: [AtomicU64; 2],
     requests: AtomicU64,
     responses_by_class: [AtomicU64; 5],
+    /// Config reload attempts by result: applied / refused / failed
+    /// (#14). A climbing refused+failed pair means an operator is
+    /// pushing configs that never take effect.
+    config_reloads: [AtomicU64; 3],
+    /// Which config is live (#14): a generation counter (1 at boot,
+    /// +1 per applied reload) and the sha256 of the file it came from,
+    /// so "did my reload land" is a metrics read, not a log grep.
+    config_generation: AtomicU64,
+    config_sha256: std::sync::Mutex<String>,
     tls_handshake_failures: AtomicU64,
     upstream_failures: AtomicU64,
     /// Requests retried once on a fresh connection after a pooled
@@ -189,6 +198,29 @@ impl Metrics {
 
     pub fn request(&self) {
         self.inner.requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record which config is live (#14): boot and every applied
+    /// reload set the generation and the file's sha256.
+    pub fn config_live(&self, sha256_hex: &str) {
+        self.inner.config_generation.fetch_add(1, Ordering::Relaxed);
+        let mut slot = self
+            .inner
+            .config_sha256
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = sha256_hex.to_owned();
+    }
+
+    /// A config reload attempt finished (#14): result is "applied",
+    /// "refused" or "failed".
+    pub fn config_reload(&self, result: &str) {
+        let slot = match result {
+            "applied" => 0,
+            "refused" => 1,
+            _ => 2,
+        };
+        self.inner.config_reloads[slot].fetch_add(1, Ordering::Relaxed);
     }
 
     /// A response went out; counted by status class.
@@ -310,6 +342,32 @@ impl Metrics {
             "# HELP rook_access_log_dropped_total Access-log entries dropped (queue full or disk error); audit entries were lost.\n# TYPE rook_access_log_dropped_total counter\nrook_access_log_dropped_total {}",
             inner.access_log_dropped.load(Ordering::Relaxed)
         );
+
+        let generation = inner.config_generation.load(Ordering::Relaxed);
+        let sha = inner
+            .config_sha256
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let _ = writeln!(
+            out,
+            "# HELP rook_config_generation Config generation: 1 at boot, +1 per applied reload (#14).\n# TYPE rook_config_generation gauge\nrook_config_generation {generation}"
+        );
+        let _ = writeln!(
+            out,
+            "# HELP rook_config_info The live config's file hash (#14).\n# TYPE rook_config_info gauge\nrook_config_info{{sha256=\"{sha}\"}} 1"
+        );
+
+        out.push_str("# HELP rook_config_reloads_total Config reload attempts, by result (#14).\n");
+        out.push_str("# TYPE rook_config_reloads_total counter\n");
+        for (result, slot) in [("applied", 0), ("refused", 1), ("failed", 2)] {
+            let _ = writeln!(
+                out,
+                "rook_config_reloads_total{{result=\"{}\"}} {}",
+                result,
+                inner.config_reloads[slot].load(Ordering::Relaxed)
+            );
+        }
 
         out.push_str("# HELP rook_responses_total Responses sent, by status class.\n");
         out.push_str("# TYPE rook_responses_total counter\n");
@@ -487,6 +545,7 @@ mod tests {
             assert!(rendered.contains("rook_acme_renewals_total{result=\"failure\"} 1"));
             assert!(rendered.contains("rook_tunnels_active 3"));
         }
+
         // Gauges drop with their guards.
         assert!(
             metrics
@@ -597,4 +656,18 @@ mod tests {
             .expect("gauge line present and numeric");
         assert!(rendered_bytes > 0);
     }
+}
+
+#[test]
+fn config_live_sets_generation_and_hash() {
+    let metrics =
+        Metrics::with_access_log_dropped(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)));
+    metrics.config_live("aa11");
+    metrics.config_live("bb22");
+    let rendered = metrics.render(0);
+    assert!(rendered.contains("rook_config_generation 2"), "{rendered}");
+    assert!(
+        rendered.contains("rook_config_info{sha256=\"bb22\"} 1"),
+        "{rendered}"
+    );
 }

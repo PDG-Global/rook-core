@@ -12,6 +12,7 @@ name = "framing-fuzz"
 path = "fuzz/framing_fuzz.rs"
 
 [dependencies]
+arc-swap = "1"
 libc = "0.2"
 anyhow = "1"
 base64 = "0.22"

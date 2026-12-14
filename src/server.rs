@@ -59,7 +59,11 @@ pub fn validate_local(config: &Config) -> Result<()> {
     Ok(())
 }
 
-pub async fn run(config: Config) -> Result<()> {
+pub async fn run(
+    config: Config,
+    config_path: std::path::PathBuf,
+    boot_config_sha256: String,
+) -> Result<()> {
     // What the operator asked the upstream side for, as one number:
     // pool x upstreams is the idle-socket working set this config can
     // park, and seeing it at startup beats discovering it at 3am
@@ -93,17 +97,28 @@ pub async fn run(config: Config) -> Result<()> {
         (None, None)
     };
     let state = AppState::new(config.clone(), access_log, dropped_counter);
+    // The live-config gauge starts at generation 1 for the boot config
+    // (#14) — the hash of the exact bytes main parsed, no re-read.
+    state.metrics.config_live(&boot_config_sha256);
     let trust = crate::trust::TrustPolicy::load(config.server.blocklist_file.as_deref())?;
-    let tls = match config.server.https_listen {
+    // The TLS world is swappable as one unit (#14): a reload rebuilds
+    // store + TLS config together and swaps the pointer, so the accept
+    // path and the 2-second certificate poll never mix a new store with
+    // an old TLS config.
+    let world = crate::reload::shared_https_world(match config.server.https_listen {
         Some(_) => {
             let certificates = CertificateStore::load(&config.sites)?;
             let server_config = certificates.server_config(config.server.allow_tls12)?;
             certificates.init_client_configs(config.server.allow_tls12)?;
-            Some((certificates, server_config))
+            Some(crate::reload::HttpsWorld {
+                certificates,
+                server_config,
+            })
         }
         None => None,
-    };
+    });
 
+    let acme_tasks = Arc::new(crate::reload::AcmeTasks::default());
     let mut servers = JoinSet::new();
     servers.spawn(run_http(Arc::clone(&state)));
     if config.metrics.enabled {
@@ -112,18 +127,17 @@ pub async fn run(config: Config) -> Result<()> {
     if config.server.blocklist_file.is_some() {
         servers.spawn(run_trust_reload(Arc::clone(&state), Arc::clone(&trust)));
     }
-    if let Some((certificates, server_config)) = tls {
-        for site in config.sites.iter().filter(|site| site.acme.is_some()) {
-            let site = site.clone();
-            let state = Arc::clone(&state);
-            let certificates = Arc::clone(&certificates);
-            let trust = Arc::clone(&trust);
-            servers.spawn(async move {
-                crate::acme::run_site(site, state, certificates, trust).await;
-                Ok(())
-            });
+    crate::reload::reconcile_acme(&acme_tasks, &config.sites, &state, &world, &trust);
+    servers.spawn({
+        let state = Arc::clone(&state);
+        let world = Arc::clone(&world);
+        async move {
+            crate::reload::run_sighup(config_path, state, world, acme_tasks, trust).await;
+            Ok(())
         }
-        servers.spawn(run_https(Arc::clone(&state), certificates, server_config));
+    });
+    if world.load_full().is_some() {
+        servers.spawn(run_https(Arc::clone(&state), Arc::clone(&world)));
     }
 
     let mut first_error = None;
@@ -185,7 +199,10 @@ async fn run_trust_reload(
 pub const MAX_METRICS_CONNECTIONS: usize = 16;
 
 async fn run_metrics(state: Arc<AppState>) -> Result<()> {
-    let listen = state.config.metrics.listen;
+    // Boot snapshot: the metrics bind is refuse-listed for reload (#14),
+    // so the value cannot change while this task lives.
+    let boot = state.config_snapshot();
+    let listen = boot.metrics.listen;
     let listener = TcpListener::bind(listen)
         .await
         .with_context(|| format!("could not bind metrics listener {listen}"))?;
@@ -293,10 +310,13 @@ fn metrics_response(
 }
 
 async fn run_http(state: Arc<AppState>) -> Result<()> {
-    let listener = TcpListener::bind(state.config.server.listen)
+    // Boot snapshot: listen addresses, timeouts and the drain budget are
+    // refuse-listed for reload (#14); this task's values cannot change.
+    let boot = state.config_snapshot();
+    let listener = TcpListener::bind(boot.server.listen)
         .await
-        .with_context(|| format!("could not bind {}", state.config.server.listen))?;
-    info!(listen = %state.config.server.listen, "Rook HTTP is listening");
+        .with_context(|| format!("could not bind {}", boot.server.listen))?;
+    info!(listen = %boot.server.listen, "Rook HTTP is listening");
 
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
@@ -336,7 +356,7 @@ async fn run_http(state: Arc<AppState>) -> Result<()> {
     }
 
     state.shutdown();
-    drain(&mut connections, &state, state.config.server.shutdown_drain).await;
+    drain(&mut connections, &state, boot.server.shutdown_drain).await;
     Ok(())
 }
 
@@ -352,9 +372,12 @@ fn spawn_http_connection(
     let service_permit = Arc::clone(&permit);
     let service_state = Arc::clone(state);
     let connection_state = Arc::clone(state);
-    let max_header_bytes = state.config.server.max_header_bytes;
-    let header_read_timeout = state.config.server.header_read_timeout;
-    let idle_timeout = state.config.server.idle_timeout;
+    // Per-connection snapshot: connection-level timeouts follow a config
+    // reload for connections accepted after it (#14).
+    let boot = state.config_snapshot();
+    let max_header_bytes = boot.server.max_header_bytes;
+    let header_read_timeout = boot.server.header_read_timeout;
+    let idle_timeout = boot.server.idle_timeout;
     let _strikes = state.strikes_global();
     connections.spawn(async move {
         let _permit = permit;
@@ -412,13 +435,11 @@ fn spawn_http_connection(
     });
 }
 
-async fn run_https(
-    state: Arc<AppState>,
-    certificates: Arc<CertificateStore>,
-    server_config: Arc<ServerConfig>,
-) -> Result<()> {
-    let listen = state
-        .config
+async fn run_https(state: Arc<AppState>, world: crate::reload::SharedHttpsWorld) -> Result<()> {
+    // Boot snapshot: listen addresses, timeouts and the drain budget are
+    // refuse-listed for reload (#14); this task's values cannot change.
+    let boot = state.config_snapshot();
+    let listen = boot
         .server
         .https_listen
         .context("HTTPS listener is not configured")?;
@@ -434,7 +455,13 @@ async fn run_https(
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
-            _ = reload.tick() => certificates.reload(),
+            // Poll through the swap (#14): the tick always reloads the
+            // CURRENT store, never one a config reload replaced.
+            _ = reload.tick() => {
+                if let Some(current) = world.load_full().as_ref() {
+                    current.certificates.reload();
+                }
+            }
             accepted = listener.accept() => {
                 let (stream, peer) = match accepted {
                     Ok(accepted) => accepted,
@@ -460,10 +487,15 @@ async fn run_https(
                         .connection_rejected(crate::metrics::Listener::Https);
                     continue;
                 };
+                // The connection's TLS world comes from one swap load:
+                // store and TLS config always pair up (#14).
+                let Some(tls_world) = world.load_full().as_ref().cloned() else {
+                    continue;
+                };
                 spawn_https_connection(
                     &mut connections,
                     &state,
-                    (server_config.clone(), certificates.clone()),
+                    (tls_world.server_config.clone(), tls_world.certificates.clone()),
                     stream,
                     peer,
                     permit,
@@ -479,7 +511,7 @@ async fn run_https(
     }
 
     state.shutdown();
-    drain(&mut connections, &state, state.config.server.shutdown_drain).await;
+    drain(&mut connections, &state, boot.server.shutdown_drain).await;
     Ok(())
 }
 
@@ -496,9 +528,12 @@ fn spawn_https_connection(
     let service_permit = Arc::clone(&permit);
     let service_state = Arc::clone(state);
     let connection_state = Arc::clone(state);
-    let max_header_bytes = state.config.server.max_header_bytes;
-    let header_read_timeout = state.config.server.header_read_timeout;
-    let idle_timeout = state.config.server.idle_timeout;
+    // Per-connection snapshot: connection-level timeouts follow a config
+    // reload for connections accepted after it (#14).
+    let boot = state.config_snapshot();
+    let max_header_bytes = boot.server.max_header_bytes;
+    let header_read_timeout = boot.server.header_read_timeout;
+    let idle_timeout = boot.server.idle_timeout;
     let strikes = state.strikes_global();
     connections.spawn(async move {
         let _permit = permit;
