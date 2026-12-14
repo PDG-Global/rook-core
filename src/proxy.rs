@@ -737,10 +737,19 @@ const FORWARDED: &[&str] = &[
 ];
 const WEBSOCKET_MAGIC: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-pub struct AppState {
+/// The immutable world a request runs against: the validated config plus
+/// what is derived from it (the host→site map). A config reload swaps
+/// this as ONE ArcSwap pointer (#14), so a request never observes half a
+/// config — its deny rules, routing, limits and logging behaviour all
+/// come from one snapshot.
+pub struct ConfigView {
     pub config: Arc<Config>,
-    pub metrics: crate::metrics::Metrics,
     sites: HashMap<String, Arc<Site>>,
+}
+
+pub struct AppState {
+    view: arc_swap::ArcSwap<ConfigView>,
+    pub metrics: crate::metrics::Metrics,
     client: ProxyClient,
     pub connections: ConnectionLimiter,
     pub acme_challenges: ChallengeStore,
@@ -760,6 +769,12 @@ pub struct AppState {
 }
 
 struct Site {
+    /// Configured hosts, kept for reload identity: a site carrying over
+    /// a reload is the one whose host list is unchanged (#14).
+    hosts: Arc<[String]>,
+    /// The site's strike rules as configured, kept so a reload can tell
+    /// "same rules, carry the live tracker" from "rules changed, rebuild".
+    strikes_config: crate::config::StrikeRulesConfig,
     routes: Vec<Route>,
     /// Static file root; the site serves files instead of proxying when
     /// set (config guarantees root and routes are mutually exclusive).
@@ -854,6 +869,8 @@ struct ProxyHttp {
     /// The upstream selected for this request, recorded on the response
     /// for the access log.
     upstream: Uri,
+    /// The config snapshot this request runs under (#14).
+    view: Arc<ConfigView>,
 }
 
 struct WebSocketUpgrade {
@@ -867,6 +884,8 @@ struct WebSocketUpgrade {
     upload_tracker: UploadTracker,
     upstream_wait: Option<UpstreamWaitGuard>,
     preserve_upstream: Arc<[http::HeaderName]>,
+    /// The config snapshot this request runs under (#14).
+    view: Arc<ConfigView>,
 }
 
 struct RequestPreparation {
@@ -885,6 +904,100 @@ struct AccessRequestInfo<'a> {
     method: &'a http::Method,
     host: &'a str,
     path: &'a str,
+}
+
+impl ConfigView {
+    /// Build the request-facing world for `config`. On reload (`previous`
+    /// is the live view) a site whose host list AND strike rules are
+    /// unchanged keeps its live strike tracker — a routine reload must
+    /// not unban banned clients (#14); a site whose strike rules changed
+    /// is rebuilt fresh, which resets its strike state (logged by the
+    /// reload orchestrator).
+    fn build(
+        config: Arc<Config>,
+        metrics: &crate::metrics::Metrics,
+        previous: Option<&ConfigView>,
+    ) -> Self {
+        // The exempt set is the operator allowlist plus the trusted
+        // proxies and Cloudflare ranges: a proxy in front of a site must
+        // never ban itself and take the site down.
+        let strike_exempt: Vec<ipnet::IpNet> = config
+            .server
+            .strike_allowlist
+            .iter()
+            .chain(config.server.trusted_proxies.iter())
+            .chain(config.server.cloudflare_ranges.iter())
+            .cloned()
+            .collect();
+        let mut sites = HashMap::new();
+        let mut route_id = 0;
+        for site_config in &config.sites {
+            let mut routes: Vec<_> = site_config
+                .routes
+                .iter()
+                .cloned()
+                .map(|route| {
+                    let id = route_id;
+                    route_id += 1;
+                    Route {
+                        id,
+                        config: route,
+                        next_upstream: AtomicUsize::new(0),
+                    }
+                })
+                .collect();
+            routes.sort_by_key(|route| std::cmp::Reverse(route.config.prefix.len()));
+            let carried = previous.and_then(|view| {
+                let host = site_config.hosts.first()?;
+                let old = view.sites.get(host)?;
+                (old.hosts.as_ref() == site_config.hosts.as_slice()
+                    && old.strikes_config == site_config.strikes)
+                    .then(|| old.strikes.clone())
+                    .flatten()
+            });
+            let strikes = match carried {
+                carried @ Some(_) => carried,
+                None => site_config.strikes.enabled.then(|| {
+                    // The scope label is the site's first configured
+                    // host: operator-supplied, bounded by the
+                    // configuration, and never request-derived. Metrics
+                    // and log lines share it.
+                    let scope = site_config.hosts.first().cloned().unwrap_or_default();
+                    let tracker = crate::strike::StrikeTracker::new(
+                        crate::strike::StrikeRules::from(&site_config.strikes),
+                        config.server.max_tracked_clients,
+                        std::time::Duration::from_secs(300),
+                        strike_exempt.clone(),
+                        scope.clone(),
+                    );
+                    metrics.register_strikes(scope, tracker.clone());
+                    tracker
+                }),
+            };
+            let site = Arc::new(Site {
+                hosts: site_config.hosts.clone().into(),
+                strikes_config: site_config.strikes.clone(),
+                routes,
+                root: site_config.root.clone(),
+                redirect_https: config.server.https_listen.is_some(),
+                require_client_certificate: site_config.require_client_certificate,
+                strikes,
+                trap_paths: site_config.strikes.trap_paths.iter().cloned().collect(),
+                preserve_upstream: site_config
+                    .preserve_upstream_headers
+                    .iter()
+                    // Config validation restricts entries to known header
+                    // names, so this parse cannot fail.
+                    .map(|name| http::HeaderName::from_bytes(name.as_bytes()).unwrap())
+                    .collect(),
+                deny: site_config.deny.clone().into(),
+            });
+            for host in &site_config.hosts {
+                sites.insert(host.clone(), Arc::clone(&site));
+            }
+        }
+        Self { config, sites }
+    }
 }
 
 impl AppState {
@@ -932,59 +1045,6 @@ impl AppState {
             .chain(config.server.cloudflare_ranges.iter())
             .cloned()
             .collect();
-        let mut sites = HashMap::new();
-        let mut route_id = 0;
-        for site_config in &config.sites {
-            let mut routes: Vec<_> = site_config
-                .routes
-                .iter()
-                .cloned()
-                .map(|route| {
-                    let id = route_id;
-                    route_id += 1;
-                    Route {
-                        id,
-                        config: route,
-                        next_upstream: AtomicUsize::new(0),
-                    }
-                })
-                .collect();
-            routes.sort_by_key(|route| std::cmp::Reverse(route.config.prefix.len()));
-            let strikes = site_config.strikes.enabled.then(|| {
-                // The scope label is the site's first configured host:
-                // operator-supplied, bounded by the configuration, and
-                // never request-derived. Metrics and log lines share it.
-                let scope = site_config.hosts.first().cloned().unwrap_or_default();
-                let tracker = crate::strike::StrikeTracker::new(
-                    crate::strike::StrikeRules::from(&site_config.strikes),
-                    config.server.max_tracked_clients,
-                    std::time::Duration::from_secs(300),
-                    strike_exempt.clone(),
-                    scope.clone(),
-                );
-                metrics.register_strikes(scope, tracker.clone());
-                tracker
-            });
-            let site = Arc::new(Site {
-                routes,
-                root: site_config.root.clone(),
-                redirect_https: config.server.https_listen.is_some(),
-                require_client_certificate: site_config.require_client_certificate,
-                strikes,
-                trap_paths: site_config.strikes.trap_paths.iter().cloned().collect(),
-                preserve_upstream: site_config
-                    .preserve_upstream_headers
-                    .iter()
-                    // Config validation restricts entries to known header
-                    // names, so this parse cannot fail.
-                    .map(|name| http::HeaderName::from_bytes(name.as_bytes()).unwrap())
-                    .collect(),
-                deny: site_config.deny.clone().into(),
-            });
-            for host in &site_config.hosts {
-                sites.insert(host.clone(), Arc::clone(&site));
-            }
-        }
 
         let (shutdown, _) = broadcast::channel(16);
         let upstream_count = config
@@ -1021,12 +1081,28 @@ impl AppState {
             shutdown,
             active_tunnels: AtomicUsize::new(0),
             tunnel_notify: Notify::new(),
-            config: Arc::new(config),
-            sites,
+            view: arc_swap::ArcSwap::from_pointee(ConfigView::build(
+                Arc::new(config),
+                &metrics,
+                None,
+            )),
             client,
             metrics,
             access_log,
         })
+    }
+
+    /// The live config snapshot. Per REQUEST (not per connection), so a
+    /// reload that adds a deny rule blocks the denied client's next
+    /// request even on an open keep-alive connection (#14); wait-free.
+    pub fn view(&self) -> arc_swap::Guard<Arc<ConfigView>> {
+        self.view.load()
+    }
+
+    /// An owned config snapshot for startup paths that read listen
+    /// addresses and timeouts once.
+    pub fn config_snapshot(&self) -> Arc<Config> {
+        self.view.load_full().config.clone()
     }
 
     /// Open WebSocket tunnels, for the metrics endpoint.
@@ -1070,11 +1146,15 @@ impl AppState {
         // level bans key on the verified client IP — the same value rate
         // limiting trusts — so a Cloudflare-fronted site bans the
         // visitor, not the edge (the edge itself is exempt).
+        // One snapshot for the whole request (#14): deny, routing,
+        // limits and logging all read the same config, and a reload
+        // mid-request never mixes two configs into one answer.
+        let view = self.view.load_full();
         let client_ip = match verified_client_ip(
             peer.ip().to_canonical(),
             request.headers(),
-            &self.config.server.trusted_proxies,
-            &self.config.server.cloudflare_ranges,
+            &view.config.server.trusted_proxies,
+            &view.config.server.cloudflare_ranges,
         ) {
             Ok(ip) => ip,
             Err(error) => {
@@ -1084,6 +1164,7 @@ impl AppState {
                 let response = error.into_response();
                 self.metrics.response(response.status().as_u16());
                 self.log_access(
+                    &view,
                     peer,
                     peer.ip(),
                     AccessRequestInfo {
@@ -1105,6 +1186,7 @@ impl AppState {
             let response = text_response(StatusCode::FORBIDDEN, "banned".to_string());
             self.metrics.response(response.status().as_u16());
             self.log_access(
+                &view,
                 peer,
                 client_ip,
                 AccessRequestInfo {
@@ -1135,7 +1217,7 @@ impl AppState {
         let upstream_wait = connection_activity
             .as_ref()
             .map(|activity| activity.begin_upstream_wait());
-        let config = Arc::clone(&self.config);
+        let config = Arc::clone(&view.config);
         let strikes = self.strikes_global.clone();
         let mut response = match Arc::clone(&self)
             .handle_inner(
@@ -1145,6 +1227,7 @@ impl AppState {
                 activity,
                 upload_activity,
                 upstream_wait,
+                Arc::clone(&view),
             )
             .await
         {
@@ -1173,6 +1256,7 @@ impl AppState {
             apply_hsts(&mut response, &config);
         }
         self.log_access(
+            &view,
             peer,
             client_ip,
             AccessRequestInfo {
@@ -1192,6 +1276,7 @@ impl AppState {
     /// itself never notices.
     fn log_access(
         &self,
+        view: &ConfigView,
         peer: SocketAddr,
         client_ip: IpAddr,
         info: AccessRequestInfo<'_>,
@@ -1222,8 +1307,8 @@ impl AppState {
             let path = crate::access::truncate_value(
                 crate::access::sanitize_path(
                     &crate::access::strip_matrix_params(info.path),
-                    &self.config.access_log.redact_prefixes,
-                    self.config.access_log.redact_case_insensitive,
+                    &view.config.access_log.redact_prefixes,
+                    view.config.access_log.redact_case_insensitive,
                 ),
                 crate::access::MAX_PATH_LEN,
             );
@@ -1254,6 +1339,7 @@ impl AppState {
         activity: Option<ActivityGuard>,
         upload_activity: Option<ActivityGuard>,
         upstream_wait: Option<UpstreamWaitGuard>,
+        view: Arc<ConfigView>,
     ) -> ProxyResult {
         let mut content_lengths = request.headers().get_all(CONTENT_LENGTH).iter();
         let first_length = content_lengths.next();
@@ -1289,7 +1375,7 @@ impl AppState {
         {
             return Err(ProxyError::MisdirectedRequest);
         }
-        let site = self.sites.get(&host.name).ok_or(ProxyError::UnknownHost)?;
+        let site = view.sites.get(&host.name).ok_or(ProxyError::UnknownHost)?;
 
         if let Some(tracker) = &site.strikes
             && tracker.is_banned(client_ip)
@@ -1358,7 +1444,7 @@ impl AppState {
                 .get::<RequestScheme>()
                 .is_some_and(|scheme| *scheme == RequestScheme::Https)
         {
-            let port = self
+            let port = view
                 .config
                 .server
                 .https_listen
@@ -1384,11 +1470,11 @@ impl AppState {
         let rate = route
             .config
             .requests_per_second
-            .unwrap_or(self.config.server.requests_per_second);
+            .unwrap_or(view.config.server.requests_per_second);
         let burst = route
             .config
             .request_burst
-            .unwrap_or(self.config.server.request_burst);
+            .unwrap_or(view.config.server.request_burst);
         if !self.rates.check(client_ip, route.id, rate, burst) {
             return Err(ProxyError::RateLimited);
         }
@@ -1408,7 +1494,7 @@ impl AppState {
             .get(CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<u64>().ok())
-            .is_some_and(|length| length > self.config.server.max_request_body_bytes)
+            .is_some_and(|length| length > view.config.server.max_request_body_bytes)
         {
             return Err(ProxyError::BodyTooLarge);
         }
@@ -1434,8 +1520,8 @@ impl AppState {
                 host: host.authority,
                 client_ip,
                 websocket: upgrade,
-                max_body: self.config.server.max_request_body_bytes,
-                idle: self.config.server.idle_timeout,
+                max_body: view.config.server.max_request_body_bytes,
+                idle: view.config.server.idle_timeout,
                 upload_activity,
             },
         )?;
@@ -1455,6 +1541,7 @@ impl AppState {
                 upload_tracker: upload_tracker.clone(),
                 upstream_wait,
                 preserve_upstream,
+                view: Arc::clone(&view),
             })
             .await
         } else {
@@ -1467,6 +1554,7 @@ impl AppState {
                 upload_tracker,
                 upstream_wait,
                 preserve_upstream,
+                view,
             })
             .await
         }
@@ -1504,7 +1592,9 @@ impl AppState {
             upstream_wait,
             preserve_upstream,
             upstream,
+            view,
         } = input;
+        let config = &view.config;
         let _upstream_wait = upstream_wait;
         let started = std::time::Instant::now();
         // Retry seed, captured before the request is consumed: a pooled
@@ -1590,8 +1680,8 @@ impl AppState {
         };
         let response = with_upload_timeout(
             &upload_tracker,
-            self.config.server.request_timeout,
-            self.config.server.idle_timeout,
+            config.server.request_timeout,
+            config.server.idle_timeout,
             self.client.request(request),
         )
         .await;
@@ -1673,8 +1763,7 @@ impl AppState {
                 // elapsed can already exceed the timeout — and a zero
                 // remainder skips the retry rather than issuing an
                 // attempt with no budget (Harry).
-                let remaining = self
-                    .config
+                let remaining = config
                     .server
                     .request_timeout
                     .saturating_sub(started.elapsed());
@@ -1698,7 +1787,7 @@ impl AppState {
                     with_upload_timeout(
                         &upload_tracker,
                         remaining,
-                        self.config.server.idle_timeout,
+                        config.server.idle_timeout,
                         self.client.request(rebuilt),
                     )
                     .await
@@ -1715,7 +1804,7 @@ impl AppState {
         let response = response?.map_err(upstream_client_error)?;
         let mut response = map_response(
             response,
-            self.config.server.idle_timeout,
+            config.server.idle_timeout,
             Some(permits),
             activity,
             &preserve_upstream,
@@ -1739,12 +1828,14 @@ impl AppState {
             upload_tracker,
             upstream_wait,
             preserve_upstream,
+            view,
         } = upgrade;
+        let config = &view.config;
         let _upstream_wait = upstream_wait;
         let authority = base.authority().ok_or(ProxyError::BadGateway)?.clone();
         let started = std::time::Instant::now();
         let stream = match timeout(
-            self.config.server.upstream_connect_timeout,
+            config.server.upstream_connect_timeout,
             TcpStream::connect(authority.as_str()),
         )
         .await
@@ -1773,11 +1864,7 @@ impl AppState {
         // the tunnel and is recorded, not silently passed. No test can
         // reach the error arm through the public path: a connected
         // socket's peer_addr does not fail on demand.
-        let blocked = self
-            .config
-            .metrics
-            .enabled
-            .then_some(self.config.metrics.listen);
+        let blocked = config.metrics.enabled.then_some(config.metrics.listen);
         match stream.peer_addr() {
             Ok(peer) if GuardedConnector::is_blocked(blocked, peer) => {
                 debug!(%peer, "WebSocket upstream resolved to the metrics listener; refusing");
@@ -1818,8 +1905,8 @@ impl AppState {
         let request = Request::from_parts(parts, body);
         let response = with_upload_timeout(
             &upload_tracker,
-            self.config.server.request_timeout,
-            self.config.server.idle_timeout,
+            config.server.request_timeout,
+            config.server.idle_timeout,
             sender.send_request(request),
         )
         .await;
@@ -1844,7 +1931,7 @@ impl AppState {
                 .insert(ProxiedUpstream(authority.to_string()));
             return Ok(map_response(
                 response,
-                self.config.server.idle_timeout,
+                config.server.idle_timeout,
                 Some(upstream_permits),
                 activity,
                 &preserve_upstream,
@@ -1856,8 +1943,8 @@ impl AppState {
         }
 
         let upstream = hyper::upgrade::on(&mut response);
-        let idle = self.config.server.websocket_idle_timeout;
-        let lifetime = self.config.server.websocket_max_lifetime;
+        let idle = config.server.websocket_idle_timeout;
+        let lifetime = config.server.websocket_max_lifetime;
         let state = Arc::clone(&self);
         state.active_tunnels.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {

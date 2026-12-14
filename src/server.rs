@@ -185,7 +185,10 @@ async fn run_trust_reload(
 pub const MAX_METRICS_CONNECTIONS: usize = 16;
 
 async fn run_metrics(state: Arc<AppState>) -> Result<()> {
-    let listen = state.config.metrics.listen;
+    // Boot snapshot: the metrics bind is refuse-listed for reload (#14),
+    // so the value cannot change while this task lives.
+    let boot = state.config_snapshot();
+    let listen = boot.metrics.listen;
     let listener = TcpListener::bind(listen)
         .await
         .with_context(|| format!("could not bind metrics listener {listen}"))?;
@@ -293,10 +296,13 @@ fn metrics_response(
 }
 
 async fn run_http(state: Arc<AppState>) -> Result<()> {
-    let listener = TcpListener::bind(state.config.server.listen)
+    // Boot snapshot: listen addresses, timeouts and the drain budget are
+    // refuse-listed for reload (#14); this task's values cannot change.
+    let boot = state.config_snapshot();
+    let listener = TcpListener::bind(boot.server.listen)
         .await
-        .with_context(|| format!("could not bind {}", state.config.server.listen))?;
-    info!(listen = %state.config.server.listen, "Rook HTTP is listening");
+        .with_context(|| format!("could not bind {}", boot.server.listen))?;
+    info!(listen = %boot.server.listen, "Rook HTTP is listening");
 
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
@@ -336,7 +342,7 @@ async fn run_http(state: Arc<AppState>) -> Result<()> {
     }
 
     state.shutdown();
-    drain(&mut connections, &state, state.config.server.shutdown_drain).await;
+    drain(&mut connections, &state, boot.server.shutdown_drain).await;
     Ok(())
 }
 
@@ -352,9 +358,12 @@ fn spawn_http_connection(
     let service_permit = Arc::clone(&permit);
     let service_state = Arc::clone(state);
     let connection_state = Arc::clone(state);
-    let max_header_bytes = state.config.server.max_header_bytes;
-    let header_read_timeout = state.config.server.header_read_timeout;
-    let idle_timeout = state.config.server.idle_timeout;
+    // Per-connection snapshot: connection-level timeouts follow a config
+    // reload for connections accepted after it (#14).
+    let boot = state.config_snapshot();
+    let max_header_bytes = boot.server.max_header_bytes;
+    let header_read_timeout = boot.server.header_read_timeout;
+    let idle_timeout = boot.server.idle_timeout;
     let _strikes = state.strikes_global();
     connections.spawn(async move {
         let _permit = permit;
@@ -417,8 +426,10 @@ async fn run_https(
     certificates: Arc<CertificateStore>,
     server_config: Arc<ServerConfig>,
 ) -> Result<()> {
-    let listen = state
-        .config
+    // Boot snapshot: listen addresses, timeouts and the drain budget are
+    // refuse-listed for reload (#14); this task's values cannot change.
+    let boot = state.config_snapshot();
+    let listen = boot
         .server
         .https_listen
         .context("HTTPS listener is not configured")?;
@@ -479,7 +490,7 @@ async fn run_https(
     }
 
     state.shutdown();
-    drain(&mut connections, &state, state.config.server.shutdown_drain).await;
+    drain(&mut connections, &state, boot.server.shutdown_drain).await;
     Ok(())
 }
 
@@ -496,9 +507,12 @@ fn spawn_https_connection(
     let service_permit = Arc::clone(&permit);
     let service_state = Arc::clone(state);
     let connection_state = Arc::clone(state);
-    let max_header_bytes = state.config.server.max_header_bytes;
-    let header_read_timeout = state.config.server.header_read_timeout;
-    let idle_timeout = state.config.server.idle_timeout;
+    // Per-connection snapshot: connection-level timeouts follow a config
+    // reload for connections accepted after it (#14).
+    let boot = state.config_snapshot();
+    let max_header_bytes = boot.server.max_header_bytes;
+    let header_read_timeout = boot.server.header_read_timeout;
+    let idle_timeout = boot.server.idle_timeout;
     let strikes = state.strikes_global();
     connections.spawn(async move {
         let _permit = permit;
