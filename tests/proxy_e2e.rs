@@ -5923,7 +5923,11 @@ async fn sighup_refuses_structural_server_changes() {
     )
     .unwrap();
     sighup(&child).await;
-    wait_for_child_log(&mut child, "reload refused").await;
+    // Assert the SPECIFIC refusal group, not the bare "reload refused":
+    // max_connections = 99 also cascades into the derived
+    // upstream_pool_idle refusal, so the generic assertion survives a
+    // deletion of the connection/tracking group (Ben's M1 mutant).
+    wait_for_child_log(&mut child, "server connection/tracking table sizes").await;
 
     let after = send_request(
         child.addr,

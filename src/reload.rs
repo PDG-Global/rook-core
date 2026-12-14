@@ -187,6 +187,15 @@ fn refused_changes(old: &Config, new: &Config) -> Vec<String> {
     if old.server.shutdown_drain != new.server.shutdown_drain {
         refused.push("server.shutdown_drain".to_owned());
     }
+    // The downstream framing cap / slowloris read timeout and the
+    // upstream client header buffer are built ONCE at startup (server.rs
+    // boot + AppState::new); a reload must refuse a change, not silently
+    // keep the boot value (Ben, #45 round 1: F1/F2).
+    if old.server.max_header_bytes != new.server.max_header_bytes
+        || old.server.header_read_timeout != new.server.header_read_timeout
+    {
+        refused.push("server header framing limits".to_owned());
+    }
     if old.metrics.enabled != new.metrics.enabled || old.metrics.listen != new.metrics.listen {
         refused.push("metrics".to_owned());
     }
