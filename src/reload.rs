@@ -225,7 +225,9 @@ pub fn reload_once(
             return Ok(ReloadOutcome::Refused(refused));
         }
         let new_world = build_https_world(&config)?;
-        let view = ConfigView::build_for_reload(Arc::new(config), metrics, &current);
+        // A ca_file that went missing or unparseable since validation
+        // fails the WHOLE reload — the running view keeps serving.
+        let view = ConfigView::build_for_reload(Arc::new(config), metrics, &current)?;
         drop(current);
         // Swap order: the TLS world first, then the request view. A
         // handshake between the two swaps pairs the new store with

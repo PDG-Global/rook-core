@@ -305,6 +305,9 @@ pub struct GuardedConnector {
     inner: HttpConnector,
     blocked: Option<SocketAddr>,
     metrics: crate::metrics::Metrics,
+    /// The live config view — the SAME pointer the request path reads
+    /// (#14/#17): upstream TLS policy and routing change as one.
+    view: Arc<arc_swap::ArcSwap<ConfigView>>,
 }
 
 impl GuardedConnector {
@@ -356,16 +359,16 @@ impl GuardedConnector {
 /// pooled request whose connection is already dead, so the read fails
 /// and the request errors or retries rather than reaching a live
 /// upstream half-sent.
-pub struct EarlyAnswerIo {
-    inner: TcpStream,
+pub struct EarlyAnswerIo<T> {
+    inner: T,
     scanner: HeadScanner,
     /// The socket has failed a write after arming: all later writes
     /// report success without touching it again.
     writes_dead: bool,
 }
 
-impl EarlyAnswerIo {
-    fn new(inner: TcpStream) -> Self {
+impl<T> EarlyAnswerIo<T> {
+    fn new(inner: T) -> Self {
         Self {
             inner,
             scanner: HeadScanner::new(),
@@ -551,7 +554,7 @@ fn parse_status_code(line: &[u8]) -> Option<u16> {
     )
 }
 
-impl AsyncRead for EarlyAnswerIo {
+impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for EarlyAnswerIo<T> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -576,7 +579,7 @@ impl AsyncRead for EarlyAnswerIo {
     }
 }
 
-impl AsyncWrite for EarlyAnswerIo {
+impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for EarlyAnswerIo<T> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
@@ -639,14 +642,87 @@ fn swallowable_write_error(error: &std::io::Error) -> bool {
     )
 }
 
-impl hyper_util::client::legacy::connect::Connection for EarlyAnswerIo {
+impl hyper_util::client::legacy::connect::Connection for EarlyAnswerIo<UpstreamStream> {
     fn connected(&self) -> hyper_util::client::legacy::connect::Connected {
-        self.inner.connected()
+        hyper_util::client::legacy::connect::Connected::new()
+    }
+}
+
+/// A TLS failure against an https upstream (#17): distinct from a plain
+/// connect failure so the proxy answers 502 Bad Gateway — the upstream
+/// presented an unusable identity — rather than 503 Unavailable.
+#[derive(Debug)]
+pub struct UpstreamTlsError(std::io::Error);
+
+impl std::fmt::Display for UpstreamTlsError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "upstream TLS failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for UpstreamTlsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// An upstream connection: plain TCP, or TLS over it (#17).
+pub enum UpstreamStream {
+    Plain(TcpStream),
+    Tls(tokio_rustls::client::TlsStream<TcpStream>),
+}
+
+impl UpstreamStream {
+    fn peer_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        match self {
+            Self::Plain(stream) => stream.peer_addr(),
+            Self::Tls(stream) => stream.get_ref().0.peer_addr(),
+        }
+    }
+}
+
+impl AsyncRead for UpstreamStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_read(context, buffer),
+            Self::Tls(stream) => Pin::new(stream).poll_read(context, buffer),
+        }
+    }
+}
+
+impl AsyncWrite for UpstreamStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_write(context, buffer),
+            Self::Tls(stream) => Pin::new(stream).poll_write(context, buffer),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_flush(context),
+            Self::Tls(stream) => Pin::new(stream).poll_flush(context),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_shutdown(context),
+            Self::Tls(stream) => Pin::new(stream).poll_shutdown(context),
+        }
     }
 }
 
 impl tower_service::Service<Uri> for GuardedConnector {
-    type Response = TokioIo<EarlyAnswerIo>;
+    type Response = TokioIo<EarlyAnswerIo<UpstreamStream>>;
     type Error = BoxError;
     type Future =
         Pin<Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>>;
@@ -661,19 +737,73 @@ impl tower_service::Service<Uri> for GuardedConnector {
     fn call(&mut self, uri: Uri) -> Self::Future {
         let blocked = self.blocked;
         let metrics = self.metrics.clone();
-        let connect = self.inner.call(uri);
+        // TLS policy from the live view (#17): a pooled connection keeps
+        // the policy it was built under (pooling is per-authority); a
+        // NEW connection after a reload uses the new policy.
+        let tls = match uri.scheme_str() {
+            Some("https") => Some(self.view.load_full()),
+            Some("http") => None,
+            _ => {
+                return Box::pin(async move {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("unsupported upstream scheme in {uri}"),
+                    )
+                    .into())
+                });
+            }
+        };
+        let connect = self.inner.call(uri.clone());
         Box::pin(async move {
-            let stream = connect.await?;
+            let stream = connect.await?.into_inner();
             // A fresh upstream TCP connection: pooled reuse never
             // reaches the connector, so this counter is the churn
             // meter (connections opened per request, vs the request
             // counter, should sit far below 1 at steady state).
             metrics.upstream_connection_opened();
-            let peer = stream.inner().peer_addr()?;
+            let peer = stream.peer_addr()?;
             if Self::is_blocked(blocked, peer) {
                 return Err(Self::refused().into());
             }
-            Ok(TokioIo::new(EarlyAnswerIo::new(stream.into_inner())))
+            let stream = match tls {
+                Some(view) => {
+                    let Some(policy) = view.upstream_tls_policy(&uri) else {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("no TLS policy for https upstream {uri}"),
+                        )
+                        .into());
+                    };
+                    // server_name overrides WHAT is checked, never
+                    // WHETHER (Ben, #17 review): verification runs for
+                    // every https upstream.
+                    let name = match &policy.server_name {
+                        Some(name) => name.clone(),
+                        None => uri.host().unwrap_or_default().to_owned(),
+                    };
+                    let server_name = rustls::pki_types::ServerName::try_from(name.clone())
+                        .map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                format!("upstream {uri} has no usable TLS name ({name:?})"),
+                            )
+                        })?;
+                    let connector = tokio_rustls::TlsConnector::from(policy.client_config);
+                    // A failed handshake is a connect error -> 502.
+                    // There is no plaintext fallback.
+                    let stream = connector
+                        .connect(server_name, stream)
+                        .await
+                        .map_err(UpstreamTlsError)?;
+                    UpstreamStream::Tls(stream)
+                }
+                None => UpstreamStream::Plain(stream),
+            };
+            let peer = stream.peer_addr()?;
+            if Self::is_blocked(blocked, peer) {
+                return Err(Self::refused().into());
+            }
+            Ok(TokioIo::new(EarlyAnswerIo::new(stream)))
         })
     }
 }
@@ -745,10 +875,28 @@ const WEBSOCKET_MAGIC: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 pub struct ConfigView {
     pub config: Arc<Config>,
     sites: HashMap<String, Arc<Site>>,
+    /// TLS client config per upstream authority (normalized:
+    /// scheme://host:port) for https:// upstreams (#17). Built with the
+    /// view, so a ca_file change applies on reload with routing, as one
+    /// snapshot — and a missing/unparseable ca_file fails the whole
+    /// reload, never a half-applied one.
+    upstream_tls: HashMap<String, UpstreamTlsPolicy>,
+}
+
+/// One upstream authority's TLS policy (#17): the client config (roots
+/// scoped to this upstream) and the optional verification-name override.
+#[derive(Clone)]
+pub struct UpstreamTlsPolicy {
+    pub client_config: Arc<rustls::ClientConfig>,
+    pub server_name: Option<String>,
 }
 
 pub struct AppState {
-    view: arc_swap::ArcSwap<ConfigView>,
+    /// Shared with the upstream connector (#17): the connector reads
+    /// the TLS policy from the SAME pointer the request path routes
+    /// through, so a reload never mixes a new route table with an old
+    /// trust store.
+    view: Arc<arc_swap::ArcSwap<ConfigView>>,
     pub metrics: crate::metrics::Metrics,
     client: ProxyClient,
     pub connections: ConnectionLimiter,
@@ -917,7 +1065,7 @@ impl ConfigView {
         config: Arc<Config>,
         metrics: &crate::metrics::Metrics,
         previous: &ConfigView,
-    ) -> Self {
+    ) -> Result<Self, crate::certificates::CertificateError> {
         Self::build(config, metrics, Some(previous))
     }
 
@@ -925,7 +1073,7 @@ impl ConfigView {
         config: Arc<Config>,
         metrics: &crate::metrics::Metrics,
         previous: Option<&ConfigView>,
-    ) -> Self {
+    ) -> Result<Self, crate::certificates::CertificateError> {
         // The exempt set is the operator allowlist plus the trusted
         // proxies and Cloudflare ranges: a proxy in front of a site must
         // never ban itself and take the site down.
@@ -1004,7 +1152,47 @@ impl ConfigView {
                 sites.insert(host.clone(), Arc::clone(&site));
             }
         }
-        Self { config, sites }
+        // One TLS client config per https upstream authority; config
+        // validation already guarantees the authority→policy mapping is
+        // unambiguous across routes.
+        let mut upstream_tls = HashMap::new();
+        for site_config in &config.sites {
+            for route in &site_config.routes {
+                for uri in &route.upstreams {
+                    if uri.scheme_str() != Some("https") {
+                        continue;
+                    }
+                    let Some(key) = crate::config::upstream_authority_key(uri) else {
+                        continue;
+                    };
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        upstream_tls.entry(key)
+                    {
+                        entry.insert(UpstreamTlsPolicy {
+                            client_config:
+                                crate::certificates::CertificateStore::upstream_client_config(
+                                    &route.upstream_tls,
+                                )?,
+                            server_name: route.upstream_tls.server_name.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            config,
+            sites,
+            upstream_tls,
+        })
+    }
+}
+
+impl ConfigView {
+    /// The TLS policy for an upstream authority, if the upstream is
+    /// configured https.
+    fn upstream_tls_policy(&self, uri: &http::Uri) -> Option<UpstreamTlsPolicy> {
+        let key = crate::config::upstream_authority_key(uri)?;
+        self.upstream_tls.get(&key).cloned()
     }
 }
 
@@ -1013,21 +1201,29 @@ impl AppState {
         config: Config,
         access_log: Option<crate::access::AccessLogger>,
         access_log_dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, crate::certificates::CertificateError> {
+        let metrics = crate::metrics::Metrics::with_access_log_dropped(access_log_dropped);
+        let view = Arc::new(arc_swap::ArcSwap::from_pointee(
+            // Startup is where an unloadable ca_file fails: the daemon
+            // refuses to start, exactly as --check does.
+            ConfigView::build(Arc::new(config.clone()), &metrics, None)?,
+        ));
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(Some(config.server.upstream_connect_timeout));
-        connector.enforce_http(true);
+        // https:// upstreams dial plain TCP here and TLS on top (#17);
+        // hyper-util refuses non-http schemes unless told otherwise.
+        connector.enforce_http(false);
         // Nagle off: proxied requests are written whole and the response
         // is wanted immediately; with it on, FreeBSD's delayed ACK adds
         // ~100ms of wall-clock per hop with the CPU idle (measured on the
         // n2 window 2026-11-14: same cell, 10.3k rps vs 7.2k).
         connector.set_nodelay(true);
-        let metrics = crate::metrics::Metrics::with_access_log_dropped(access_log_dropped);
         let blocked = config.metrics.enabled.then_some(config.metrics.listen);
         let connector = GuardedConnector {
             inner: connector,
             blocked,
             metrics: metrics.clone(),
+            view: Arc::clone(&view),
         };
         let client = Client::builder(TokioExecutor::new())
             .http1_max_buf_size(config.server.max_header_bytes)
@@ -1069,7 +1265,7 @@ impl AppState {
             "global".to_owned(),
         );
         metrics.register_strikes("global".to_owned(), strikes_global.clone());
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             strikes_global,
             connections: ConnectionLimiter::new(
                 config.server.max_connections,
@@ -1089,15 +1285,11 @@ impl AppState {
             shutdown,
             active_tunnels: AtomicUsize::new(0),
             tunnel_notify: Notify::new(),
-            view: arc_swap::ArcSwap::from_pointee(ConfigView::build(
-                Arc::new(config),
-                &metrics,
-                None,
-            )),
+            view,
             client,
             metrics,
             access_log,
-        })
+        }))
     }
 
     /// The live config snapshot. Per REQUEST (not per connection), so a
@@ -2376,6 +2568,19 @@ fn protected_header(name: &HeaderName) -> bool {
 /// Errors after the request was accepted stay 502.
 fn upstream_client_error(error: ClientError) -> ProxyError {
     if error.is_connect() {
+        // A TLS failure against an https upstream (verification, wrong
+        // name, expired, version floor) is Bad Gateway — the upstream
+        // answered but its identity is unusable — not 503 Unavailable
+        // (#17). There is never a plaintext fallback.
+        let mut source: Option<&(dyn std::error::Error + 'static)> =
+            std::error::Error::source(&error);
+        while let Some(cause) = source {
+            if cause.downcast_ref::<UpstreamTlsError>().is_some() {
+                debug!(error = %error, "upstream TLS verification failed");
+                return ProxyError::BadGateway;
+            }
+            source = cause.source();
+        }
         debug!(error = %error, "upstream refused the connection");
         return ProxyError::UpstreamUnavailable;
     }
@@ -2816,14 +3021,16 @@ mod reload_carry_tests {
     #[test]
     fn a_reload_with_unchanged_strike_rules_keeps_the_ban() {
         let metrics = metrics();
-        let view = ConfigView::build(Arc::new(config_with_strike_threshold(1)), &metrics, None);
+        let view =
+            ConfigView::build(Arc::new(config_with_strike_threshold(1)), &metrics, None).unwrap();
         let ip = banned_client(&view);
 
         let reloaded = ConfigView::build_for_reload(
             Arc::new(config_with_strike_threshold(1)),
             &metrics,
             &view,
-        );
+        )
+        .unwrap();
         let tracker = reloaded
             .sites
             .get("example.com")
@@ -2840,14 +3047,16 @@ mod reload_carry_tests {
     #[test]
     fn a_reload_with_changed_strike_rules_rebuilds_the_tracker() {
         let metrics = metrics();
-        let view = ConfigView::build(Arc::new(config_with_strike_threshold(1)), &metrics, None);
+        let view =
+            ConfigView::build(Arc::new(config_with_strike_threshold(1)), &metrics, None).unwrap();
         let ip = banned_client(&view);
 
         let reloaded = ConfigView::build_for_reload(
             Arc::new(config_with_strike_threshold(5)),
             &metrics,
             &view,
-        );
+        )
+        .unwrap();
         let tracker = reloaded
             .sites
             .get("example.com")

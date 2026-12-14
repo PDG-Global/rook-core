@@ -96,7 +96,7 @@ pub async fn run(
     } else {
         (None, None)
     };
-    let state = AppState::new(config.clone(), access_log, dropped_counter);
+    let state = AppState::new(config.clone(), access_log, dropped_counter)?;
     // The live-config gauge starts at generation 1 for the boot config
     // (#14) — the hash of the exact bytes main parsed, no re-read.
     state.metrics.config_live(&boot_config_sha256);

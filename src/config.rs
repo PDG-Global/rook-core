@@ -241,11 +241,33 @@ impl Default for StrikeRulesConfig {
 pub struct RouteConfig {
     pub prefix: String,
     pub upstreams: Vec<Uri>,
+    /// TLS policy for `https://` upstreams (#17): extra trust roots, the
+    /// TLS 1.2 compat opt-in and the SNI/verification name override.
+    /// Verification itself (chain + name) is not configurable — it is
+    /// always on; there is no insecure mode.
+    pub upstream_tls: UpstreamTlsConfig,
     pub websocket: bool,
     pub origins: Vec<String>,
     pub allow_remote_http: bool,
     pub requests_per_second: Option<u32>,
     pub request_burst: Option<u32>,
+}
+
+/** TLS policy for a route's `https://` upstreams (#17). */
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpstreamTlsConfig {
+    /// PEM file with extra trust roots for these upstreams, scoped to
+    /// exactly the upstreams that reference it: a private CA trusted for
+    /// one upstream cannot mint a certificate another upstream accepts.
+    pub ca_file: Option<PathBuf>,
+    /// Allow TLS 1.2 to the upstream (rustls's 1.2 suites are
+    /// ECDHE+AEAD only). Default false: TLS 1.3, mirroring the
+    /// downstream posture.
+    pub tls12: bool,
+    /// SNI and certificate verification name override, for upstreams
+    /// whose certificate name differs from the URL host (IP-literal
+    /// upstreams verify against the IP SAN and need no override).
+    pub server_name: Option<String>,
 }
 
 /// Configuration loading, decoding, or validation failure.
@@ -665,6 +687,15 @@ struct RawRouteConfig {
     allow_remote_http: bool,
     requests_per_second: Option<u32>,
     request_burst: Option<u32>,
+    upstream_tls: RawUpstreamTlsConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawUpstreamTlsConfig {
+    ca_file: Option<PathBuf>,
+    tls12: bool,
+    server_name: Option<String>,
 }
 
 impl TryFrom<RawConfig> for Config {
@@ -684,6 +715,7 @@ impl TryFrom<RawConfig> for Config {
             sites.push(site);
         }
         reject_metrics_upstream(&metrics, &sites)?;
+        check_upstream_tls_conflicts(&sites)?;
 
         Ok(Self {
             server,
@@ -1473,15 +1505,112 @@ fn parse_route(
         ));
     }
 
+    if raw.websocket && upstreams.iter().any(|u| u.scheme_str() == Some("https")) {
+        // WebSocket over a TLS upstream (wss) is a later phase (#17):
+        // refuse at load rather than half-work.
+        return Err(validation(
+            format!("{base}.upstreams"),
+            "websocket routes do not support https upstreams yet".to_owned(),
+        ));
+    }
+    let upstream_tls = validate_upstream_tls(&raw.upstream_tls)
+        .map_err(|message| validation(format!("{base}.upstream_tls"), message))?;
+
     Ok(RouteConfig {
         prefix,
         upstreams,
+        upstream_tls,
         websocket: raw.websocket,
         origins: raw.origins,
         allow_remote_http: raw.allow_remote_http,
         requests_per_second: raw.requests_per_second,
         request_burst: raw.request_burst,
     })
+}
+
+/// Validate the route's upstream TLS policy (#17): the CA file must
+/// exist and parse as PEM now (a bad file fails --check and refuses a
+/// reload, never strands it half-applied), and a server_name override
+/// must be a usable TLS name (DNS name or IP literal).
+fn validate_upstream_tls(raw: &RawUpstreamTlsConfig) -> Result<UpstreamTlsConfig, String> {
+    if let Some(ca_file) = &raw.ca_file {
+        use rustls::pki_types::pem::PemObject;
+        let file = std::fs::File::open(ca_file)
+            .map_err(|error| format!("could not read ca_file {}: {error}", ca_file.display()))?;
+        let mut found = 0_usize;
+        let items =
+            rustls::pki_types::CertificateDer::pem_reader_iter(std::io::BufReader::new(file));
+        for item in items {
+            item.map_err(|error| {
+                format!("ca_file {} is not valid PEM: {error}", ca_file.display())
+            })?;
+            found += 1;
+        }
+        if found == 0 {
+            return Err(format!(
+                "ca_file {} holds no certificates",
+                ca_file.display()
+            ));
+        }
+    }
+    if let Some(name) = &raw.server_name {
+        rustls::pki_types::ServerName::try_from(name.as_str())
+            .map_err(|_| format!("server_name {name:?} is not a valid DNS name or IP literal"))?;
+    }
+    Ok(UpstreamTlsConfig {
+        ca_file: raw.ca_file.clone(),
+        tls12: raw.tls12,
+        server_name: raw.server_name.clone(),
+    })
+}
+
+/// The identity of an upstream for TLS-policy purposes (#17): scheme,
+/// case-folded host, and the port with the scheme default filled in.
+/// `https://Host:443` and `https://host` are the SAME upstream — two
+/// routes may not give it different TLS settings.
+pub fn upstream_authority_key(uri: &Uri) -> Option<String> {
+    let scheme = uri.scheme_str()?;
+    let host = uri.host()?;
+    let default_port = match scheme {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let port = uri.port_u16().unwrap_or(default_port);
+    Some(format!("{scheme}://{}:{port}", host.to_ascii_lowercase()))
+}
+
+/// Cross-route check (#17): one upstream identity, one TLS policy.
+fn check_upstream_tls_conflicts(sites: &[SiteConfig]) -> Result<(), ConfigError> {
+    let mut seen: std::collections::HashMap<String, &UpstreamTlsConfig> =
+        std::collections::HashMap::new();
+    for (site_index, site) in sites.iter().enumerate() {
+        for (route_index, route) in site.routes.iter().enumerate() {
+            for uri in &route.upstreams {
+                if uri.scheme_str() != Some("https") {
+                    continue;
+                }
+                let Some(key) = upstream_authority_key(uri) else {
+                    continue;
+                };
+                match seen.get(&key) {
+                    None => {
+                        seen.insert(key, &route.upstream_tls);
+                    }
+                    Some(previous) if **previous == route.upstream_tls => {}
+                    Some(_) => {
+                        return Err(validation(
+                            format!("sites[{site_index}].routes[{route_index}].upstream_tls"),
+                            format!(
+                                "upstream {key} already has different TLS settings on another route"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_prefix(prefix: &str) -> Result<(), String> {
@@ -1562,16 +1691,18 @@ fn parse_upstream(value: &str, allow_remote_http: bool) -> Result<Uri, String> {
         .parse::<Uri>()
         .map_err(|error| format!("invalid absolute HTTP URI: {error}"))?;
     validate_absolute_http_uri(&uri)?;
-    if uri.scheme_str() != Some("http") {
-        return Err("HTTPS upstreams are not implemented yet".to_owned());
-    }
     if uri
         .path_and_query()
         .is_some_and(|path| path.query().is_some())
     {
         return Err("upstream must not contain a query".to_owned());
     }
-    if !allow_remote_http && !uri.host().is_some_and(is_loopback_host) {
+    // https:// upstreams are TLS-verified end to end (#17), so the
+    // loopback/allow_remote_http gate is about PLAIN HTTP only.
+    if uri.scheme_str() == Some("http")
+        && !allow_remote_http
+        && !uri.host().is_some_and(is_loopback_host)
+    {
         return Err("non-loopback HTTP upstream requires allow_remote_http = true".to_owned());
     }
     Ok(uri)
@@ -1954,7 +2085,51 @@ upstreams = ["http://127.0.0.1"]
         assert!(Config::parse(&config_with_upstream("http://127.0.0.1:8080")).is_ok());
         assert!(Config::parse(&config_with_upstream("http://[::1]:8080")).is_ok());
         assert!(Config::parse(&config_with_upstream("http://localhost:8080")).is_ok());
-        assert!(Config::parse(&config_with_upstream("https://upstream.example.com")).is_err());
+        // #17: https upstreams are supported and TLS-verified end to
+        // end, so the remote gate does not apply to them (it exists to
+        // keep PLAIN HTTP from leaving the box unchecked).
+        assert!(Config::parse(&config_with_upstream("https://upstream.example.com")).is_ok());
+    }
+
+    #[test]
+    fn websocket_route_refuses_https_upstreams() {
+        // #17: wss is a later phase — refuse at load, never half-work.
+        let config = "[[sites]]\nhosts = ['example.com']\n[[sites.routes]]\nprefix = '/'\nwebsocket = true\nupstreams = ['https://127.0.0.1:8443']\n";
+        let error = Config::parse(config).unwrap_err().to_string();
+        assert!(error.contains("websocket"), "{error}");
+        // Mixed lists are refused too — not just all-https ones.
+        let mixed = "[[sites]]\nhosts = ['example.com']\n[[sites.routes]]\nprefix = '/'\nwebsocket = true\nupstreams = ['http://127.0.0.1:8080', 'https://127.0.0.1:8443']\n";
+        assert!(Config::parse(mixed).is_err(), "mixed ws+https must refuse");
+    }
+
+    #[test]
+    fn upstream_tls_settings_validate() {
+        // server_name must be a usable TLS name.
+        let bad = "[[sites]]\nhosts = ['example.com']\n[[sites.routes]]\nprefix = '/'\nupstreams = ['https://127.0.0.1:8443']\n[sites.routes.upstream_tls]\nserver_name = 'not a name'\n";
+        assert!(Config::parse(bad).is_err());
+        // A missing ca_file fails at load, not at request time.
+        let missing = "[[sites]]\nhosts = ['example.com']\n[[sites.routes]]\nprefix = '/'\nupstreams = ['https://127.0.0.1:8443']\n[sites.routes.upstream_tls]\nca_file = '/nonexistent/ca.pem'\n";
+        let error = Config::parse(missing).unwrap_err().to_string();
+        assert!(error.contains("ca_file"), "{error}");
+    }
+
+    #[test]
+    fn one_upstream_one_tls_policy_across_routes() {
+        // https://EXAMPLE.com:443 and https://example.com are the same
+        // upstream identity; different TLS settings must conflict.
+        let conflict = "[[sites]]\nhosts = ['example.com']\n[[sites.routes]]\nprefix = '/'\nupstreams = ['https://EXAMPLE.com:443']\n[sites.routes.upstream_tls]\ntls12 = true\n[[sites.routes]]\nprefix = '/x'\nupstreams = ['https://example.com']\n";
+        let error = Config::parse(&conflict).unwrap_err().to_string();
+        assert!(error.contains("different TLS settings"), "{error}");
+        // Same settings on both routes: fine.
+        let same = conflict.replace(
+            "prefix = '/x'\nupstreams = ['https://example.com']",
+            "prefix = '/x'\nupstreams = ['https://example.com']\n[sites.routes.upstream_tls]\ntls12 = true",
+        );
+        assert!(
+            Config::parse(&same).is_ok(),
+            "{:?}",
+            Config::parse(&same).err()
+        );
     }
 
     #[test]
