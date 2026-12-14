@@ -149,6 +149,53 @@ fn refused_changes(old: &Config, new: &Config) -> Vec<String> {
     if old.server.allow_tls12 != new.server.allow_tls12 {
         refused.push("server.allow_tls12".to_owned());
     }
+    // Structural server settings are read ONCE at startup: the limiter
+    // table sizes, the upstream client's pool/timeout build, the global
+    // strike rules and the drain budget. Without a refusal they would
+    // silently keep the boot values on a reload — worse than an error.
+    if old.server.max_connections != new.server.max_connections
+        || old.server.max_connections_per_ip != new.server.max_connections_per_ip
+        || old.server.max_tracked_clients != new.server.max_tracked_clients
+    {
+        refused.push("server connection/tracking table sizes".to_owned());
+    }
+    if old.server.upstream_connect_timeout != new.server.upstream_connect_timeout
+        || old.server.upstream_pool_idle != new.server.upstream_pool_idle
+        || old.server.upstream_pool_idle_timeout != new.server.upstream_pool_idle_timeout
+    {
+        refused.push("server upstream pool/connect settings".to_owned());
+    }
+    if old.server.max_connections_per_upstream != new.server.max_connections_per_upstream
+        || old.server.max_upstream_per_ip != new.server.max_upstream_per_ip
+    {
+        refused.push("server upstream limiter sizes".to_owned());
+    }
+    // The blocklist poll task spawns only when a file is configured, and
+    // the strike exemption set is baked into the trackers at build.
+    if old.server.blocklist_file != new.server.blocklist_file {
+        refused.push("server.blocklist_file".to_owned());
+    }
+    if old.server.trusted_proxies != new.server.trusted_proxies
+        || old.server.cloudflare_ranges != new.server.cloudflare_ranges
+        || old.server.strike_allowlist != new.server.strike_allowlist
+    {
+        refused.push("server trusted-proxies/ranges (strike exemptions)".to_owned());
+    }
+    if old.server.strikes != new.server.strikes {
+        refused.push("server.strikes (global rules)".to_owned());
+    }
+    if old.server.shutdown_drain != new.server.shutdown_drain {
+        refused.push("server.shutdown_drain".to_owned());
+    }
+    // The downstream framing cap / slowloris read timeout and the
+    // upstream client header buffer are built ONCE at startup (server.rs
+    // boot + AppState::new); a reload must refuse a change, not silently
+    // keep the boot value (Ben, #45 round 1: F1/F2).
+    if old.server.max_header_bytes != new.server.max_header_bytes
+        || old.server.header_read_timeout != new.server.header_read_timeout
+    {
+        refused.push("server header framing limits".to_owned());
+    }
     if old.metrics.enabled != new.metrics.enabled || old.metrics.listen != new.metrics.listen {
         refused.push("metrics".to_owned());
     }

@@ -5907,6 +5907,36 @@ async fn sighup_deny_applies_on_the_same_keep_alive_connection() {
     );
 }
 
+/// Structural server settings (limiter table sizes, upstream pool build,
+/// strike exemptions…) are read once at startup: a reload changing one
+/// must be refused by name, never silently keep the boot value.
+#[cfg(unix)]
+#[tokio::test]
+async fn sighup_refuses_structural_server_changes() {
+    let (upstream, _guard) = spawn_identity_upstream("ok").await;
+    let (mut child, config_path) = spawn_reload_child(upstream, "").await;
+    wait_for_child_log(&mut child, "Rook HTTP is listening").await;
+
+    std::fs::write(
+        &config_path,
+        rook_config_site(child.addr, &[upstream], "max_connections = 99\n", "", ""),
+    )
+    .unwrap();
+    sighup(&child).await;
+    // Assert the SPECIFIC refusal group, not the bare "reload refused":
+    // max_connections = 99 also cascades into the derived
+    // upstream_pool_idle refusal, so the generic assertion survives a
+    // deletion of the connection/tracking group (Ben's M1 mutant).
+    wait_for_child_log(&mut child, "server connection/tracking table sizes").await;
+
+    let after = send_request(
+        child.addr,
+        "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(after.status, 200, "the running config never left");
+}
+
 /// A config that does not parse fails the reload; the running config is
 /// untouched and the process keeps serving.
 #[cfg(unix)]
@@ -6645,4 +6675,53 @@ async fn https_upstream_ipv6_literal_verifies_ip_san() {
         response.status, 200,
         "IP-literal upstream must verify against the IP SAN"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sighup_refuses_max_header_bytes_change() {
+    let (upstream, _guard) = spawn_identity_upstream("ok").await;
+    let (mut child, config_path) = spawn_reload_child(upstream, "").await;
+    wait_for_child_log(&mut child, "Rook HTTP is listening").await;
+    std::fs::write(
+        &config_path,
+        rook_config_site(
+            child.addr,
+            &[upstream],
+            "max_header_bytes = 16384\n",
+            "",
+            "",
+        ),
+    )
+    .unwrap();
+    sighup(&child).await;
+    // Assert the SPECIFIC refusal reason, not just "reload refused".
+    wait_for_child_log(&mut child, "server header framing limits").await;
+    let after = send_request(
+        child.addr,
+        "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(after.status, 200, "the running config never left");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sighup_refuses_header_read_timeout_change() {
+    let (upstream, _guard) = spawn_identity_upstream("ok").await;
+    let (mut child, config_path) = spawn_reload_child(upstream, "").await;
+    wait_for_child_log(&mut child, "Rook HTTP is listening").await;
+    std::fs::write(
+        &config_path,
+        rook_config_site(child.addr, &[upstream], "header_read_timeout = 5\n", "", ""),
+    )
+    .unwrap();
+    sighup(&child).await;
+    wait_for_child_log(&mut child, "server header framing limits").await;
+    let after = send_request(
+        child.addr,
+        "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(after.status, 200, "the running config never left");
 }
