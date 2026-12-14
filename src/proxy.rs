@@ -1289,6 +1289,7 @@ impl AppState {
     /// Emit the access-log entry for a completed response. Best effort:
     /// a full channel or disk error drops it and counts it — the request
     /// itself never notices.
+    #[allow(clippy::too_many_arguments)]
     fn log_access(
         &self,
         view: &ConfigView,
@@ -1346,6 +1347,7 @@ impl AppState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_inner(
         self: Arc<Self>,
         _peer: SocketAddr,

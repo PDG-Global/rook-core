@@ -227,9 +227,13 @@ async fn spawn_rook_site(
         );
         let config = Config::parse(&input).unwrap();
         let task = tokio::spawn(async move {
-            server::run(config, std::path::PathBuf::from("rookd.toml"))
-                .await
-                .unwrap();
+            server::run(
+                config,
+                std::path::PathBuf::from("rookd.toml"),
+                String::new(),
+            )
+            .await
+            .unwrap();
         });
         let deadline = Instant::now() + IO_TIMEOUT;
         loop {
@@ -545,9 +549,13 @@ async fn spawn_https_rook_site(
     );
     let config = Config::parse(&input).unwrap();
     let task = tokio::spawn(async move {
-        server::run(config, std::path::PathBuf::from("rookd.toml"))
-            .await
-            .unwrap();
+        server::run(
+            config,
+            std::path::PathBuf::from("rookd.toml"),
+            String::new(),
+        )
+        .await
+        .unwrap();
     });
     for addr in [http_addr, https_addr] {
         let deadline = Instant::now() + IO_TIMEOUT;
@@ -3093,9 +3101,13 @@ upstreams = ["http://{upstream}"]
     std::fs::write(&config_path, &input).unwrap();
     let config = Config::parse(&input).unwrap();
     let task = tokio::spawn(async move {
-        server::run(config, std::path::PathBuf::from("rookd.toml"))
-            .await
-            .unwrap();
+        server::run(
+            config,
+            std::path::PathBuf::from("rookd.toml"),
+            String::new(),
+        )
+        .await
+        .unwrap();
     });
     let _task = TaskGuard(task);
     let deadline = Instant::now() + IO_TIMEOUT;
@@ -3839,9 +3851,13 @@ trap_paths = ["/wp-admin"]
         );
         let config = Config::parse(&input).unwrap();
         let task = tokio::spawn(async move {
-            server::run(config, std::path::PathBuf::from("rookd.toml"))
-                .await
-                .unwrap();
+            server::run(
+                config,
+                std::path::PathBuf::from("rookd.toml"),
+                String::new(),
+            )
+            .await
+            .unwrap();
         });
         let deadline = Instant::now() + IO_TIMEOUT;
         let mut bound = false;
@@ -5040,9 +5056,13 @@ upstreams = ["http://{upstream}"]
     );
     let config = Config::parse(&input).unwrap();
     let task = tokio::spawn(async move {
-        server::run(config, std::path::PathBuf::from("rookd.toml"))
-            .await
-            .unwrap();
+        server::run(
+            config,
+            std::path::PathBuf::from("rookd.toml"),
+            String::new(),
+        )
+        .await
+        .unwrap();
     });
     for addr in [http_addr, https_addr] {
         let deadline = Instant::now() + IO_TIMEOUT;
@@ -5267,9 +5287,13 @@ upstreams = ["http://{upstream}"]
     );
     let config = Config::parse(&input).unwrap();
     let task = tokio::spawn(async move {
-        server::run(config, std::path::PathBuf::from("rookd.toml"))
-            .await
-            .unwrap();
+        server::run(
+            config,
+            std::path::PathBuf::from("rookd.toml"),
+            String::new(),
+        )
+        .await
+        .unwrap();
     });
     for addr in [http_addr, https_addr] {
         let deadline = Instant::now() + IO_TIMEOUT;

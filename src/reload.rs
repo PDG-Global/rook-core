@@ -180,7 +180,7 @@ fn refused_changes(old: &Config, new: &Config) -> Vec<String> {
             .sites
             .iter()
             .find(|s| s.hosts.first() == Some(first))
-            .map(|s| acme_fixed(s));
+            .map(acme_fixed);
         if old_fixed.is_some() && old_fixed != Some(acme_fixed(new_site)) {
             refused.push(format!("sites[{first}].acme state/trust/directory"));
         }

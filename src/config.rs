@@ -349,9 +349,15 @@ impl Config {
             path: path.to_path_buf(),
             source,
         })?;
-        let input = String::from_utf8_lossy(&bytes);
+        // Strict UTF-8, same contract as read_to_string: a config with
+        // invalid bytes is a load error, never silently lossy-parsed.
+        let input = String::from_utf8(bytes).map_err(|error| ConfigError::Read {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+        })?;
         let config = Self::parse(&input)?;
         config.check_fd_budget()?;
+        let bytes = input.into_bytes();
         Ok((config, bytes))
     }
 
@@ -1708,6 +1714,18 @@ upstreams = ["http://127.0.0.1:8080"]
         format!(
             "[server]\nhttps_listen = '127.0.0.1:8443'\n[[sites]]\nhosts = ['example.com']\n[sites.acme]\n{settings}\n[[sites.routes]]\nprefix = '/'\nupstreams = ['http://127.0.0.1:8080']\n"
         )
+    }
+
+    #[test]
+    fn invalid_utf8_config_is_a_load_error() {
+        // Reload #14 review: load_with_bytes must keep read_to_string's
+        // strict contract — an invalid byte is a load error, never a
+        // lossy parse.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rookd.toml");
+        std::fs::write(&path, b"[[sites]]\nhosts = [\"exa\xffmple.com\"]\n").unwrap();
+        assert!(Config::load(&path).is_err());
+        assert!(Config::load_with_bytes(&path).is_err());
     }
 
     #[test]

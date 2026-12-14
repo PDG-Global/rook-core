@@ -546,20 +546,6 @@ mod tests {
             assert!(rendered.contains("rook_tunnels_active 3"));
         }
 
-        #[test]
-        fn config_live_sets_generation_and_hash() {
-            let metrics = Metrics::with_access_log_dropped(std::sync::Arc::new(
-                std::sync::atomic::AtomicU64::new(0),
-            ));
-            metrics.config_live("aa11");
-            metrics.config_live("bb22");
-            let rendered = metrics.render(0);
-            assert!(rendered.contains("rook_config_generation 2"), "{rendered}");
-            assert!(
-                rendered.contains("rook_config_info{sha256=\"bb22\"} 1"),
-                "{rendered}"
-            );
-        }
         // Gauges drop with their guards.
         assert!(
             metrics
@@ -670,4 +656,18 @@ mod tests {
             .expect("gauge line present and numeric");
         assert!(rendered_bytes > 0);
     }
+}
+
+#[test]
+fn config_live_sets_generation_and_hash() {
+    let metrics =
+        Metrics::with_access_log_dropped(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)));
+    metrics.config_live("aa11");
+    metrics.config_live("bb22");
+    let rendered = metrics.render(0);
+    assert!(rendered.contains("rook_config_generation 2"), "{rendered}");
+    assert!(
+        rendered.contains("rook_config_info{sha256=\"bb22\"} 1"),
+        "{rendered}"
+    );
 }

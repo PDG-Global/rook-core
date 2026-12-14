@@ -38,7 +38,14 @@ struct Cli {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let config = Config::load(&cli.config)?;
+    let (config, config_bytes) = Config::load_with_bytes(&cli.config)?;
+    let config_sha256: String = {
+        use sha2::Digest;
+        sha2::Sha256::digest(&config_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
     if cli.check {
         server::validate_local(&config)?;
         println!("Configuration is valid: {}", cli.config.display());
@@ -50,5 +57,5 @@ async fn main() -> Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
-    server::run(config, cli.config).await
+    server::run(config, cli.config, config_sha256).await
 }

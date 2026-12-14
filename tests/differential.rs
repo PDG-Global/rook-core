@@ -303,9 +303,13 @@ upstreams = ["http://{upstream}"]
     );
     let config = Config::parse(&config).unwrap();
     let task = tokio::spawn(async move {
-        server::run(config, std::path::PathBuf::from("rookd.toml"))
-            .await
-            .unwrap();
+        server::run(
+            config,
+            std::path::PathBuf::from("rookd.toml"),
+            String::new(),
+        )
+        .await
+        .unwrap();
     });
     assert!(
         wait_for_port(addr, IO_TIMEOUT).await,
