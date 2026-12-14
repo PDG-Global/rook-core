@@ -629,10 +629,17 @@ fn spawn_https_connection(
         let activity = ConnectionActivity::default();
         let service_activity = activity.clone();
         let service_client_cert_verified = client_cert_verified.clone();
+        // Per-connection concurrent-WebSocket budget: one H2 connection
+        // carries many streams, so WebSocket capacity is capped per
+        // stream, not per connection (#16).
+        let service_ws_budget = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let service = service_fn(move |mut request| {
             request
                 .extensions_mut()
                 .insert(ConnectionLease(Arc::clone(&service_permit)));
+            request
+                .extensions_mut()
+                .insert(crate::proxy::WsConnBudget(Arc::clone(&service_ws_budget)));
             request.extensions_mut().insert(RequestScheme::Https);
             request.extensions_mut().insert(service_activity.clone());
             if let Some(server_name) = &server_name {
@@ -672,6 +679,10 @@ fn spawn_https_connection(
             .keep_alive_interval(Some(idle_timeout / 2))
             .keep_alive_timeout(idle_timeout)
             .timer(TokioTimer::new());
+        // RFC 8441 extended CONNECT (WebSockets over HTTP/2). A CONNECT
+        // without :protocol=websocket is refused in the proxy before
+        // any routing — this flag only lets the pseudo-header through.
+        builder.http2().enable_connect_protocol();
         let connection = builder.serve_connection_with_upgrades(io, service);
         tokio::pin!(connection);
         let mut shutdown = connection_state.subscribe_shutdown();

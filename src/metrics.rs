@@ -61,6 +61,30 @@ impl Listener {
 
 /// What an upstream latency observation was for. A closed label set,
 /// like `Listener`: nothing request-derived ever becomes a label value.
+/// The downstream transport a WebSocket arrived on (#16): h1 Upgrade
+/// or H2 extended CONNECT (RFC 8441).
+#[derive(Clone, Copy)]
+pub enum WsTransport {
+    H1,
+    H2,
+}
+
+impl WsTransport {
+    fn index(self) -> usize {
+        match self {
+            WsTransport::H1 => 0,
+            WsTransport::H2 => 1,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            WsTransport::H1 => "h1",
+            WsTransport::H2 => "h2",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpstreamKind {
     Http,
@@ -133,6 +157,11 @@ struct Inner {
     /// near 1 means the idle pool is not absorbing anything (Harry,
     /// saturation window 2026-11-13).
     upstream_connections_opened: AtomicU64,
+    /// WebSocket upgrade attempts by transport (h1 / h2) and result
+    /// (accept / refuse) (#16). A rollout is watched here: a
+    /// per-transport regression shows as refuse climbing on one slot
+    /// only.
+    websocket_upgrades: [[AtomicU64; 2]; 2],
     /// Upstream request-latency histogram, by kind. Slots are
     /// NON-cumulative (slot i counts observations in
     /// `(bucket[i-1], bucket[i]]`, the last slot counts the rest);
@@ -247,6 +276,11 @@ impl Metrics {
 
     /// A request whose pooled upstream connection died is being retried
     /// once on a fresh connection.
+    pub fn websocket_upgrade(&self, transport: WsTransport, accepted: bool) {
+        self.inner.websocket_upgrades[transport.index()][usize::from(!accepted)]
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn upstream_retried(&self) {
         self.inner.upstream_retries.fetch_add(1, Ordering::Relaxed);
     }
@@ -461,6 +495,18 @@ impl Metrics {
             out,
             "# HELP rook_tunnels_active Open WebSocket tunnels.\n# TYPE rook_tunnels_active gauge\nrook_tunnels_active {tunnels_active}"
         );
+        out.push_str("# HELP rook_websocket_upgrades_total WebSocket upgrade attempts, by transport (h1/h2) and result.\n# TYPE rook_websocket_upgrades_total counter\n");
+        for transport in [WsTransport::H1, WsTransport::H2] {
+            for (result, index) in [("accept", 0), ("refuse", 1)] {
+                let value =
+                    inner.websocket_upgrades[transport.index()][index].load(Ordering::Relaxed);
+                let _ = writeln!(
+                    out,
+                    "rook_websocket_upgrades_total{{transport=\"{}\",result=\"{result}\"}} {value}",
+                    transport.label(),
+                );
+            }
+        }
 
         out.push_str("# HELP rook_strikes_total Strikes recorded, by scope and reason.\n");
         out.push_str("# TYPE rook_strikes_total counter\n");
