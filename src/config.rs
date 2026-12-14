@@ -338,13 +338,21 @@ fn rlimit_nofile() -> Option<u64> {
 impl Config {
     /// Read, parse, and validate a TOML configuration file.
     pub fn load(path: &Path) -> Result<Config, ConfigError> {
-        let input = fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        Self::load_with_bytes(path).map(|(config, _)| config)
+    }
+
+    /// Load and also return the exact bytes the config was parsed from
+    /// (#14): the reload path pins its live-config hash to what was
+    /// read — one read, no TOCTOU window between hash and parse.
+    pub fn load_with_bytes(path: &Path) -> Result<(Config, Vec<u8>), ConfigError> {
+        let bytes = fs::read(path).map_err(|source| ConfigError::Read {
             path: path.to_path_buf(),
             source,
         })?;
+        let input = String::from_utf8_lossy(&bytes);
         let config = Self::parse(&input)?;
         config.check_fd_budget()?;
-        Ok(config)
+        Ok((config, bytes))
     }
 
     /// Worst-case descriptor budget against RLIMIT_NOFILE. Warns on

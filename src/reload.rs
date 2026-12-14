@@ -188,6 +188,15 @@ fn refused_changes(old: &Config, new: &Config) -> Vec<String> {
     refused
 }
 
+/// sha256 of the config file, hex — the value behind
+/// `rook_config_info{sha256=...}` so an operator can confirm WHICH file
+/// is live without log access.
+fn hex_sha256(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// What one reload attempt did.
 pub enum ReloadOutcome {
     Applied,
@@ -207,8 +216,9 @@ pub fn reload_once(
     metrics: &crate::metrics::Metrics,
 ) -> ReloadOutcome {
     let attempt = (|| -> Result<ReloadOutcome> {
-        let config = Config::load(config_path)?;
+        let (config, bytes) = Config::load_with_bytes(config_path)?;
         server::validate_local(&config)?;
+        let sha256_hex = hex_sha256(&bytes);
         let current = state.view();
         let refused = refused_changes(&current.config, &config);
         if !refused.is_empty() {
@@ -224,6 +234,7 @@ pub fn reload_once(
         world.store(new_world.map(Arc::new));
         state.swap_view(view);
         reconcile_acme(acme, &state.view().config.sites, state, world, trust);
+        metrics.config_live(&sha256_hex);
         Ok(ReloadOutcome::Applied)
     })();
     let attempt = attempt.unwrap_or_else(ReloadOutcome::Failed);

@@ -93,6 +93,17 @@ pub async fn run(config: Config, config_path: std::path::PathBuf) -> Result<()> 
         (None, None)
     };
     let state = AppState::new(config.clone(), access_log, dropped_counter);
+    // The live-config gauge starts at generation 1 for the boot config
+    // (#14); a missed read only means the gauge stays empty until the
+    // first reload, so this never blocks startup.
+    if let Ok(bytes) = std::fs::read(&config_path) {
+        use sha2::Digest;
+        let sha: String = sha2::Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        state.metrics.config_live(&sha);
+    }
     let trust = crate::trust::TrustPolicy::load(config.server.blocklist_file.as_deref())?;
     // The TLS world is swappable as one unit (#14): a reload rebuilds
     // store + TLS config together and swaps the pointer, so the accept
