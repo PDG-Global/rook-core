@@ -142,6 +142,14 @@ pub struct ServerConfig {
     pub header_read_timeout: Duration,
     pub request_timeout: Duration,
     pub upstream_connect_timeout: Duration,
+    /// Active upstream probing interval (#15); None = probing off
+    /// (passive marking still runs). Set by `[server.health] interval`.
+    pub health_probe_interval: Option<Duration>,
+    /// Active probe timeout; always < the probe interval.
+    pub health_probe_timeout: Duration,
+    /// Passive mark-down duration after a connect-class failure.
+    /// Zero disables passive marking (documented).
+    pub upstream_down_cooldown: Duration,
     pub idle_timeout: Duration,
     pub websocket_idle_timeout: Duration,
     pub websocket_max_lifetime: Duration,
@@ -453,6 +461,15 @@ struct RawConfig {
     access_log: RawAccessLogConfig,
 }
 
+/// `[server.health]` — active upstream probing (#15).
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct RawHealthConfig {
+    interval: Option<u64>,
+    timeout: Option<u64>,
+    cooldown: Option<u64>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawMetricsConfig {
@@ -560,6 +577,7 @@ struct RawServerConfig {
     header_read_timeout: u64,
     request_timeout: u64,
     upstream_connect_timeout: u64,
+    health: Option<RawHealthConfig>,
     idle_timeout: u64,
     websocket_idle_timeout: u64,
     websocket_max_lifetime: u64,
@@ -594,6 +612,7 @@ impl Default for RawServerConfig {
             header_read_timeout: 10,
             request_timeout: 30,
             upstream_connect_timeout: 5,
+            health: None,
             idle_timeout: 60,
             websocket_idle_timeout: 300,
             websocket_max_lifetime: 3600,
@@ -890,6 +909,43 @@ fn parse_server(raw: RawServerConfig) -> Result<ServerConfig, ConfigError> {
     // covers their sum.
     let pool_bound = raw.max_connections.min(raw.max_connections_per_upstream);
     let upstream_pool_idle = raw.upstream_pool_idle.unwrap_or(pool_bound).min(pool_bound);
+    // [server.health] (#15): interval >= 2s (a sub-2s probe cadence is a
+    // self-DoS), timeout in [1s, interval) defaulting to 2s (or the
+    // largest second below the interval), cooldown default 5s, 0 =
+    // passive marking off (Ben #5: bounds are stated, not silently
+    // clamped).
+    let raw_health = raw.health.clone().unwrap_or_default();
+    let health_probe_interval = raw_health.interval.map(Duration::from_secs);
+    if let Some(interval) = health_probe_interval
+        && interval < Duration::from_secs(2)
+    {
+        return Err(ConfigError::Validation {
+            field: "server.health interval".to_owned(),
+            message: "must be at least 2 seconds".to_owned(),
+        });
+    }
+    let health_probe_timeout = match raw_health.timeout {
+        Some(secs) => Duration::from_secs(secs),
+        None => health_probe_interval
+            .map(|interval| Duration::from_secs(2).min(interval - Duration::from_secs(1)))
+            .unwrap_or(Duration::from_secs(2)),
+    };
+    if health_probe_timeout < Duration::from_secs(1) {
+        return Err(ConfigError::Validation {
+            field: "server.health timeout".to_owned(),
+            message: "must be at least 1 second".to_owned(),
+        });
+    }
+    if let Some(interval) = health_probe_interval
+        && health_probe_timeout >= interval
+    {
+        return Err(ConfigError::Validation {
+            field: "server.health timeout".to_owned(),
+            message: "must be below the interval".to_owned(),
+        });
+    }
+    let upstream_down_cooldown = Duration::from_secs(raw_health.cooldown.unwrap_or(5));
+
     let server = ServerConfig {
         listen,
         https_listen,
@@ -912,6 +968,9 @@ fn parse_server(raw: RawServerConfig) -> Result<ServerConfig, ConfigError> {
         header_read_timeout: Duration::from_secs(raw.header_read_timeout),
         request_timeout: Duration::from_secs(raw.request_timeout),
         upstream_connect_timeout: Duration::from_secs(raw.upstream_connect_timeout),
+        health_probe_interval,
+        health_probe_timeout,
+        upstream_down_cooldown,
         idle_timeout: Duration::from_secs(raw.idle_timeout),
         websocket_idle_timeout: Duration::from_secs(raw.websocket_idle_timeout),
         websocket_max_lifetime: Duration::from_secs(raw.websocket_max_lifetime),
@@ -2111,6 +2170,32 @@ upstreams = ["http://127.0.0.1"]
         let missing = "[[sites]]\nhosts = ['example.com']\n[[sites.routes]]\nprefix = '/'\nupstreams = ['https://127.0.0.1:8443']\n[sites.routes.upstream_tls]\nca_file = '/nonexistent/ca.pem'\n";
         let error = Config::parse(missing).unwrap_err().to_string();
         assert!(error.contains("ca_file"), "{error}");
+    }
+
+    #[test]
+    fn health_check_settings_validate() {
+        let base = "[server]\nlisten = '127.0.0.1:0'\nhealth.interval = {interval}\n{extra}[[sites]]\nhosts = ['example.com']\n[[sites.routes]]\nprefix = '/'\nupstreams = ['http://127.0.0.1:8080']\n";
+        // Sub-2s interval refused (probe-storm floor).
+        assert!(Config::parse(&base.replace("{interval}", "1").replace("{extra}", "")).is_err());
+        // Timeout must stay below the interval.
+        let clash = base
+            .replace("{interval}", "5")
+            .replace("{extra}", "health.timeout = 5\n");
+        assert!(Config::parse(&clash).is_err());
+        // Defaults: interval off without the table; timeout 2s at interval 10.
+        let plain = base
+            .replace("[server]\nlisten = '127.0.0.1:0'\nhealth.interval = {interval}\n{extra}", "[server]\nlisten = '127.0.0.1:0'\n");
+        let config = Config::parse(&plain).unwrap();
+        assert!(config.server.health_probe_interval.is_none());
+        let on = Config::parse(&base.replace("{interval}", "10").replace("{extra}", "")).unwrap();
+        assert_eq!(on.server.health_probe_interval, Some(std::time::Duration::from_secs(10)));
+        assert_eq!(on.server.health_probe_timeout, std::time::Duration::from_secs(2));
+        assert_eq!(on.server.upstream_down_cooldown, std::time::Duration::from_secs(5));
+        // cooldown = 0 means passive marking off.
+        let off = base
+            .replace("{interval}", "10")
+            .replace("{extra}", "health.cooldown = 0\n");
+        assert!(Config::parse(&off).unwrap().server.upstream_down_cooldown.is_zero());
     }
 
     #[test]

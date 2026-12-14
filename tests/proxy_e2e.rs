@@ -6725,3 +6725,327 @@ async fn sighup_refuses_header_read_timeout_change() {
     .await;
     assert_eq!(after.status, 200, "the running config never left");
 }
+
+// ---- Upstream health checks, rook-core#15 ----
+
+/// An upstream that always answers the same status.
+async fn spawn_status_upstream(status: u16) -> (SocketAddr, TaskGuard) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_head(&mut stream).await;
+            let response = format!(
+                "HTTP/1.1 {status} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nko"
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    (addr, TaskGuard(task))
+}
+
+/// An address nothing listens on.
+async fn dead_addr() -> SocketAddr {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    addr
+}
+
+const GET: &str = "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n";
+
+/// Passive marking: a connect-class failure marks the upstream down and
+/// later requests skip it (#15).
+#[tokio::test]
+async fn passive_marking_skips_a_dead_upstream() {
+    let dead = dead_addr().await;
+    let (live, _guard) = spawn_identity_upstream("live").await;
+    let server = spawn_rook(&[dead, live], "", "").await;
+    // Requests hit dead and live in turn until the first dead attempt
+    // fails and marks it down...
+    let mut saw_failure = false;
+    for _ in 0..6 {
+        if send_request(server.addr, GET).await.status == 503 {
+            saw_failure = true;
+            break;
+        }
+    }
+    assert!(saw_failure, "the dead upstream must fail a request once");
+    // ...then every request rides the live one for the cooldown (5s
+    // default — comfortably longer than this loop).
+    for _ in 0..4 {
+        let response = send_request(server.addr, GET).await;
+        assert_eq!(response.status, 200, "marked-down upstream must be skipped");
+        assert_eq!(response.body, b"live");
+    }
+}
+
+/// Fail-open: the ONLY upstream marked down is still tried — a health
+/// blind spot must never blackhole a site (#15).
+#[tokio::test]
+async fn all_down_still_attempts_the_upstream() {
+    let dead = dead_addr().await;
+    let server = spawn_rook(&[dead], "", "").await;
+    // First request marks it down (503 = connect failure); the second
+    // must still attempt it — same 503, not a health-gate error.
+    assert_eq!(send_request(server.addr, GET).await.status, 503);
+    assert_eq!(send_request(server.addr, GET).await.status, 503);
+}
+
+/// Fail-open never relaxes verification (Ben #2): a marked-down https
+/// upstream with a bad certificate is still tried, and still 502s.
+#[tokio::test]
+async fn fail_open_never_relaxes_tls_verification() {
+    let ca = TestCa::new();
+    let cert = ca.issue("other.test", false); // wrong name for BACKEND_NAME
+    let (upstream, _guard) = spawn_tls_upstream(&cert, false, None).await;
+    let server = spawn_rook_https(upstream, &tls_settings(&ca, Some(BACKEND_NAME), false)).await;
+    // First request fails verification and marks the upstream down...
+    assert_eq!(send_request(server.addr, GET).await.status, 502);
+    // ...and the fail-open retry verifies exactly the same.
+    assert_eq!(send_request(server.addr, GET).await.status, 502);
+}
+
+/// A 500 is not a health signal (Ben #3): an upstream that answers —
+/// even with a server error — is never marked down.
+#[tokio::test]
+async fn server_errors_do_not_mark_an_upstream_down() {
+    let (erroring, _g1) = spawn_status_upstream(500).await;
+    let (healthy, _g2) = spawn_identity_upstream("b").await;
+    let server = spawn_rook(&[erroring, healthy], "", "").await;
+    let mut five_hundreds = 0;
+    let mut two_hundreds = 0;
+    for _ in 0..8 {
+        match send_request(server.addr, GET).await.status {
+            500 => five_hundreds += 1,
+            200 => two_hundreds += 1,
+            other => panic!("unexpected status {other}"),
+        }
+    }
+    assert!(
+        five_hundreds > 0 && two_hundreds > 0,
+        "round robin must keep visiting the 500-ing upstream ({five_hundreds}x500, {two_hundreds}x200)"
+    );
+}
+
+/// Active probing revives an upstream WITHOUT a failed request first:
+/// with a long passive cooldown, only a probe can bring it back (#15).
+#[tokio::test]
+async fn active_probing_revives_a_recovered_upstream() {
+    let addr = dead_addr().await;
+    let server = spawn_rook(
+        &[addr],
+        "health.interval = 2\nhealth.timeout = 1\nhealth.cooldown = 60\n",
+        "",
+    )
+    .await;
+    assert_eq!(send_request(server.addr, GET).await.status, 503);
+    // Revive the upstream on the same address; cooldown (60s) is far
+    // beyond the test window, so passive expiry cannot explain recovery.
+    let (_same, _guard) = spawn_identity_upstream("back").await; // different port: use bind
+    drop(_same);
+    let listener = TcpListener::bind(addr).await.unwrap();
+    let revive = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_head(&mut stream).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nback")
+                .await;
+        }
+    });
+    let _revive = TaskGuard(revive);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let response = send_request(server.addr, GET).await;
+        if response.status == 200 {
+            assert_eq!(response.body, b"back");
+            return;
+        }
+        assert!(Instant::now() < deadline, "probe never marked the upstream up");
+        sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// The probe VERIFIES (Ben #1): an https upstream with a wrong-name
+/// certificate is probed DOWN (never "dialed up"), and a private-CA
+/// upstream probes UP via the route's ca_file. Observed through the
+/// metrics endpoint, not the request path — the probe itself is under
+/// test.
+#[tokio::test]
+async fn https_probe_verifies_never_just_dials() {
+    let ca = TestCa::new();
+    let good_cert = ca.issue(BACKEND_NAME, false);
+    let bad_cert = ca.issue("other.test", false);
+    let (good, _g1) = spawn_tls_upstream(&good_cert, false, None).await;
+    let (bad, _g2) = spawn_tls_upstream(&bad_cert, false, None).await;
+    let addr = free_addr().await;
+    let metrics_addr = free_addr().await;
+    let input = format!(
+        r#"
+[server]
+listen = "{addr}"
+header_read_timeout = 1
+request_timeout = 2
+upstream_connect_timeout = 1
+idle_timeout = 1
+websocket_idle_timeout = 2
+websocket_max_lifetime = 5
+shutdown_drain = 1
+
+[server.health]
+interval = 2
+timeout = 1
+
+[metrics]
+enabled = true
+listen = "{metrics_addr}"
+
+[[sites]]
+hosts = ["example.com"]
+
+[[sites.routes]]
+prefix = "/good"
+upstreams = ["https://{good}"]
+[sites.routes.upstream_tls]
+ca_file = "{ca}"
+server_name = "{BACKEND_NAME}"
+
+[[sites.routes]]
+prefix = "/bad"
+upstreams = ["https://{bad}"]
+[sites.routes.upstream_tls]
+ca_file = "{ca}"
+server_name = "{BACKEND_NAME}"
+"#,
+        ca = ca.cert_pem.display(),
+    );
+    let config = Config::parse(&input).unwrap();
+    let task = tokio::spawn(async move {
+        server::run(config, std::path::PathBuf::from("rookd.toml"), String::new())
+            .await
+            .unwrap();
+    });
+    let _server = TaskGuard(task);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(stream) = TcpStream::connect(metrics_addr).await {
+            drop(stream);
+            break;
+        }
+        assert!(Instant::now() < deadline, "metrics endpoint never came up");
+        sleep(Duration::from_millis(200)).await;
+    }
+    // Let at least two probe rounds land, then scrape (the metrics
+    // endpoint answers GET /metrics only, on a loopback Host).
+    const SCRAPE: &str = "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    sleep(Duration::from_secs(5)).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let text = loop {
+        let body = send_request(metrics_addr, SCRAPE).await;
+        let text = String::from_utf8_lossy(&body.body).to_string();
+        if text.contains("rook_upstream_healthy") {
+            break text;
+        }
+        assert!(Instant::now() < deadline, "scrape never carried health metrics");
+        sleep(Duration::from_millis(300)).await;
+    };
+    let good_key = format!("https://{good}");
+    let bad_key = format!("https://{bad}");
+    assert!(
+        text.contains(&format!("rook_upstream_healthy{{upstream=\"{good_key}\"}} 1")),
+        "good upstream must probe UP: {text}"
+    );
+    assert!(
+        text.contains(&format!("rook_upstream_healthy{{upstream=\"{bad_key}\"}} 0")),
+        "wrong-name upstream must probe DOWN: {text}"
+    );
+    assert!(
+        text.contains(&format!("rook_upstream_probes_total{{upstream=\"{bad_key}\",result=\"failed\"}}")),
+        "the bad upstream must record failed probes: {text}"
+    );
+}
+
+/// Health state rides a reload (Ben #4): a marked-down upstream stays
+/// marked across a routine SIGHUP reload.
+#[cfg(unix)]
+#[tokio::test]
+async fn sighup_reload_keeps_health_state() {
+    let dead = dead_addr().await;
+    let (live, _guard) = spawn_identity_upstream("live").await;
+    let listen = free_addr().await;
+    let config_dir = tempfile::tempdir().unwrap();
+    let config_path = config_dir.path().join("rookd.toml");
+    let write = |extra: &str| {
+        format!(
+            r#"
+[server]
+listen = "{listen}"
+header_read_timeout = 1
+request_timeout = 2
+upstream_connect_timeout = 1
+idle_timeout = 1
+websocket_idle_timeout = 2
+websocket_max_lifetime = 5
+shutdown_drain = 1
+health.cooldown = 60
+{extra}
+
+[[sites]]
+hosts = ["example.com"]
+
+[[sites.routes]]
+prefix = "/"
+upstreams = ["http://{dead}", "http://{live}"]
+"#
+        )
+    };
+    std::fs::write(&config_path, write("")).unwrap();
+    let binary = env!("CARGO_BIN_EXE_rookd");
+    let mut command = Command::new(binary);
+    command.arg("--config").arg(&config_path);
+    command
+        .env("RUST_LOG", "info")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child_proc = command.spawn().unwrap();
+    let stdout = child_proc.stdout.take().unwrap();
+    let (log_tx, logs) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = log_tx.send(line);
+        }
+    });
+    let mut child = ChildRook {
+        addr: listen,
+        child: child_proc,
+        logs,
+        _config_dir: config_dir,
+    };
+    wait_for_child_log(&mut child, "Rook HTTP is listening").await;
+    // Mark the dead upstream (one failed request) — cooldown 60s.
+    let mut saw_failure = false;
+    for _ in 0..6 {
+        if send_request(child.addr, GET).await.status == 503 {
+            saw_failure = true;
+            break;
+        }
+    }
+    assert!(saw_failure, "the dead upstream must fail once");
+    for _ in 0..2 {
+        assert_eq!(send_request(child.addr, GET).await.status, 200);
+    }
+    // A routine reload (HSTS change only — a knob the template doesn't
+    // already set) must NOT resurrect it.
+    std::fs::write(&config_path, write("hsts_max_age = 31536000\n")).unwrap();
+    sighup(&child).await;
+    wait_for_child_log(&mut child, "configuration reloaded").await;
+    for _ in 0..4 {
+        let response = send_request(child.addr, GET).await;
+        assert_eq!(
+            response.status, 200,
+            "a reload must not resurrect a marked-down upstream"
+        );
+    }
+}

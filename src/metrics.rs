@@ -147,6 +147,11 @@ struct Inner {
     /// by scope (`global` or a site host). Registered once per tracker
     /// at startup.
     strike_trackers: Mutex<Vec<(String, StrikeTracker)>>,
+    /// Upstream health entries (#15), keyed by normalized authority;
+    /// the set is REPLACED on each config view build (boot or reload),
+    /// so removed upstreams stop rendering while carried entries keep
+    /// their counters.
+    health_entries: Mutex<std::collections::HashMap<String, Arc<crate::health::HealthEntry>>>,
 }
 
 /// Keeps the active-connection gauge balanced with the connection's
@@ -292,6 +297,14 @@ impl Metrics {
     /// `scope` (`global` or a site host from the configuration).
     pub fn register_strikes(&self, scope: String, tracker: StrikeTracker) {
         lock_recover(&self.inner.strike_trackers).push((scope, tracker));
+    }
+
+    /// Replace the upstream health set rendered in every scrape (#15).
+    pub fn set_health_entries(
+        &self,
+        entries: std::collections::HashMap<String, Arc<crate::health::HealthEntry>>,
+    ) {
+        *lock_recover(&self.inner.health_entries) = entries;
     }
 
     /// Render every counter and gauge in Prometheus text format.
@@ -478,6 +491,58 @@ impl Metrics {
             let _ = writeln!(
                 out,
                 "rook_ban_rejected_total{{scope=\"{scope}\"}} {rejected}"
+            );
+        }
+
+        // Upstream health (#15): healthy gauge + mark/probe counters,
+        // labelled by the normalized authority.
+        let health = lock_recover(&inner.health_entries);
+        let mut health_snapshots: Vec<(String, (bool, u64, u64, u64, u64))> = health
+            .iter()
+            .map(|(authority, entry)| (authority.clone(), entry.snapshot()))
+            .collect();
+        drop(health);
+        health_snapshots.sort_by(|left, right| left.0.cmp(&right.0));
+        out.push_str(
+            "# HELP rook_upstream_healthy Upstream currently usable: 1 up, 0 marked down (#15).\n",
+        );
+        out.push_str("# TYPE rook_upstream_healthy gauge\n");
+        for (authority, (healthy, _, _, _, _)) in &health_snapshots {
+            let authority = escape_label(authority);
+            let _ = writeln!(
+                out,
+                "rook_upstream_healthy{{upstream=\"{authority}\"}} {}",
+                i32::from(*healthy)
+            );
+        }
+        out.push_str(
+            "# HELP rook_upstream_marks_total Upstream health state marks, by direction (#15).\n",
+        );
+        out.push_str("# TYPE rook_upstream_marks_total counter\n");
+        for (authority, (_, down, up, _, _)) in &health_snapshots {
+            let authority = escape_label(authority);
+            let _ = writeln!(
+                out,
+                "rook_upstream_marks_total{{upstream=\"{authority}\",state=\"down\"}} {down}"
+            );
+            let _ = writeln!(
+                out,
+                "rook_upstream_marks_total{{upstream=\"{authority}\",state=\"up\"}} {up}"
+            );
+        }
+        out.push_str(
+            "# HELP rook_upstream_probes_total Active health probes, by result (#15).\n",
+        );
+        out.push_str("# TYPE rook_upstream_probes_total counter\n");
+        for (authority, (_, _, _, ok, failed)) in &health_snapshots {
+            let authority = escape_label(authority);
+            let _ = writeln!(
+                out,
+                "rook_upstream_probes_total{{upstream=\"{authority}\",result=\"ok\"}} {ok}"
+            );
+            let _ = writeln!(
+                out,
+                "rook_upstream_probes_total{{upstream=\"{authority}\",result=\"failed\"}} {failed}"
             );
         }
 
