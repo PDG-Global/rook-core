@@ -23,7 +23,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -35,7 +35,7 @@ use http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri,
     header::{
         CONNECTION, CONTENT_LENGTH, COOKIE, HOST, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY,
-        SEC_WEBSOCKET_VERSION, UPGRADE,
+        SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, UPGRADE,
     },
 };
 use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
@@ -922,6 +922,10 @@ pub struct AppState {
     client_upstreams: ClientUpstreamLimiter,
     shutdown: broadcast::Sender<()>,
     active_tunnels: AtomicUsize,
+    /// Live H2 WebSocket streams server-wide (#16): the H2 lease is
+    /// per stream, not per connection, so capacity is counted here
+    /// and per connection (WsConnBudget).
+    ws_streams: AtomicUsize,
     tunnel_notify: Notify,
     /// The structured access log; None when disabled. Entries are
     /// best-effort — a full channel or a disk error drops them, never
@@ -1313,6 +1317,7 @@ impl AppState {
             ),
             shutdown,
             active_tunnels: AtomicUsize::new(0),
+            ws_streams: AtomicUsize::new(0),
             tunnel_notify: Notify::new(),
             view,
             client,
@@ -1585,6 +1590,37 @@ impl AppState {
         upstream_wait: Option<UpstreamWaitGuard>,
         view: Arc<ConfigView>,
     ) -> ProxyResult {
+        // RFC 8441 extended CONNECT (#16): the ONLY CONNECT rook
+        // serves is a WebSocket bootstrap. Anything else — no
+        // :protocol, a different value, any case — is refused before
+        // routing and before any upstream dial: rook is not a generic
+        // CONNECT proxy. Hop headers on the request are refused too
+        // (h2 forbids them at the protocol layer; their presence is a
+        // smuggling attempt).
+        let h2_ws = if request.method() == Method::CONNECT {
+            // RFC 8441 lives on H2 over TLS (ALPN): the :protocol
+            // extension exists only there, and cleartext h2c attempts
+            // get no WebSocket service either.
+            let websocket = request
+                .extensions()
+                .get::<RequestScheme>()
+                .is_some_and(|scheme| *scheme == RequestScheme::Https)
+                && request
+                    .extensions()
+                    .get::<hyper::ext::Protocol>()
+                    .is_some_and(|protocol| protocol.as_str() == "websocket");
+            if !websocket
+                || request.headers().contains_key(UPGRADE)
+                || request.headers().contains_key(CONNECTION)
+            {
+                self.metrics
+                    .websocket_upgrade(crate::metrics::WsTransport::H2, false);
+                return Err(ProxyError::BadRequest);
+            }
+            true
+        } else {
+            false
+        };
         let mut content_lengths = request.headers().get_all(CONTENT_LENGTH).iter();
         let first_length = content_lengths.next();
         if first_length.is_some()
@@ -1724,15 +1760,32 @@ impl AppState {
         }
 
         let upgrade = websocket_upgrade(&request)?;
-        if upgrade && !route.config.websocket {
+        if (upgrade || h2_ws) && !route.config.websocket {
+            self.metrics.websocket_upgrade(
+                if h2_ws {
+                    crate::metrics::WsTransport::H2
+                } else {
+                    crate::metrics::WsTransport::H1
+                },
+                false,
+            );
             return Err(ProxyError::BadRequest);
         }
         let websocket_key = if upgrade {
-            validate_websocket(&request, &route.config)?;
+            validate_websocket(&request, &route.config).inspect_err(|_| {
+                self.metrics
+                    .websocket_upgrade(crate::metrics::WsTransport::H1, false);
+            })?;
             request_key(request.headers())
         } else {
             None
         };
+        if h2_ws {
+            validate_websocket_h2(&request, &route.config).inspect_err(|_| {
+                self.metrics
+                    .websocket_upgrade(crate::metrics::WsTransport::H2, false);
+            })?;
+        }
         if request
             .headers()
             .get(CONTENT_LENGTH)
@@ -1746,6 +1799,28 @@ impl AppState {
         let (base, permits) = self.select_upstream(route, client_ip, &view.health)?;
         let uri = upstream_uri(&base, &path, request.uri().query())
             .map_err(|_| ProxyError::BadRequest)?;
+        if h2_ws {
+            // The H2 path builds its own upstream handshake (h1
+            // Upgrade, RFC 8441 §6) and must take the raw request —
+            // body included — before prepare_request wraps either.
+            let conn_budget = request
+                .extensions()
+                .get::<WsConnBudget>()
+                .cloned()
+                .ok_or(ProxyError::BadRequest)?;
+            return self
+                .proxy_websocket_h2(WebSocketH2 {
+                    request,
+                    uri,
+                    base,
+                    permits,
+                    activity,
+                    upstream_wait,
+                    conn_budget,
+                    view: Arc::clone(&view),
+                })
+                .await;
+        }
         let downstream_upgrade = upgrade.then(|| hyper::upgrade::on(&mut request));
         let connection_lease = upgrade
             .then(|| request.extensions().get::<ConnectionLease>().cloned())
@@ -2215,8 +2290,12 @@ impl AppState {
         }
         if !valid_websocket_upgrade(response.headers(), &websocket_key) {
             connection_task.abort();
+            self.metrics
+                .websocket_upgrade(crate::metrics::WsTransport::H1, false);
             return Err(ProxyError::BadGateway);
         }
+        self.metrics
+            .websocket_upgrade(crate::metrics::WsTransport::H1, true);
 
         let upstream = hyper::upgrade::on(&mut response);
         let idle = config.server.websocket_idle_timeout;
@@ -2250,6 +2329,202 @@ impl AppState {
             .extensions_mut()
             .insert(ProxiedUpstream(authority.to_string()));
         Ok(map_response(response, idle, None, None, &preserve_upstream))
+    }
+
+    /// RFC 8441 (#16): validate, dial the upstream with a classic h1
+    /// WebSocket handshake (the upstream target comes from CONFIG —
+    /// the request's :authority is never consulted), then bridge the
+    /// H2 stream to the upgraded tunnel. The downstream answer is 200
+    /// with a streaming body; the stream is the channel, so a
+    /// misbridged path hangs — the e2e proves bytes flow both ways
+    /// inside the idle timeout.
+    async fn proxy_websocket_h2(self: Arc<Self>, handoff: WebSocketH2) -> ProxyResult {
+        let WebSocketH2 {
+            request,
+            uri,
+            base,
+            permits: upstream_permits,
+            activity,
+            upstream_wait,
+            conn_budget,
+            view,
+        } = handoff;
+        let config = &view.config;
+        // The stream slot is the H2 lease: per-connection and global
+        // caps, released at stream end (RST_STREAM included).
+        let Some(stream_permit) = WsStreamPermit::acquire(&conn_budget, &self) else {
+            self.metrics
+                .websocket_upgrade(crate::metrics::WsTransport::H2, false);
+            return Err(ProxyError::RateLimited);
+        };
+        let authority = base.authority().ok_or(ProxyError::BadGateway)?.clone();
+        let started = std::time::Instant::now();
+        let stream = match timeout(
+            config.server.upstream_connect_timeout,
+            TcpStream::connect(authority.as_str()),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            result => {
+                self.metrics
+                    .upstream_latency(crate::metrics::UpstreamKind::WebSocket, started.elapsed());
+                return match result {
+                    Ok(Err(_)) => Err(ProxyError::BadGateway),
+                    _ => Err(ProxyError::Timeout),
+                };
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        // Same fail-closed metrics-listener guard as the h1 tunnel.
+        let blocked = config.metrics.enabled.then_some(config.metrics.listen);
+        match stream.peer_addr() {
+            Ok(peer) if GuardedConnector::is_blocked(blocked, peer) => {
+                debug!(%peer, "WebSocket upstream resolved to the metrics listener; refusing");
+                self.metrics.upstream_failed();
+                return Err(ProxyError::BadGateway);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                warn!(%error, "WebSocket upstream has no peer address; refusing the tunnel");
+                self.metrics.upstream_failed();
+                return Err(ProxyError::BadGateway);
+            }
+        }
+        let (mut sender, connection) =
+            match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
+                Ok(parts) => parts,
+                Err(_) => {
+                    self.metrics.upstream_latency(
+                        crate::metrics::UpstreamKind::WebSocket,
+                        started.elapsed(),
+                    );
+                    return Err(ProxyError::BadGateway);
+                }
+            };
+        let connection_task = tokio::spawn(async move {
+            if let Err(error) = connection.with_upgrades().await {
+                debug!(error = %error, "WebSocket upstream connection ended");
+            }
+        });
+
+        // The H2 stream rides hyper's upgrade mechanism: a successful
+        // response fulfills it with the client stream. Take the handle
+        // before the request is rebuilt for the upstream.
+        let mut request = request;
+        let downstream = hyper::upgrade::on(&mut request);
+        // Build the h1 handshake: method and target from the config
+        // route; Origin, the WS sub-protocol and extension offers, and
+        // any auth headers forwarded unchanged; a FRESH key (the h2
+        // handshake has none to forward).
+        let (mut parts, _body) = request.into_parts();
+        let key = fresh_websocket_key();
+        parts.method = Method::GET;
+        parts.uri = uri;
+        parts.headers.remove(HOST);
+        parts.headers.insert(
+            HOST,
+            authority
+                .as_str()
+                .parse()
+                .map_err(|_| ProxyError::BadGateway)?,
+        );
+        parts.headers.remove(SEC_WEBSOCKET_KEY);
+        parts.headers.insert(
+            SEC_WEBSOCKET_KEY,
+            key.parse().map_err(|_| ProxyError::BadGateway)?,
+        );
+        parts
+            .headers
+            .insert(UPGRADE, HeaderValue::from_static("websocket"));
+        parts
+            .headers
+            .insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+        parts
+            .headers
+            .insert(SEC_WEBSOCKET_VERSION, HeaderValue::from_static("13"));
+        let empty: RequestBody = Box::pin(
+            Full::new(Bytes::new()).map_err(|never: std::convert::Infallible| match never {}),
+        );
+        let request = Request::from_parts(parts, empty);
+        let response = sender.send_request(request).await;
+        self.metrics
+            .upstream_latency(crate::metrics::UpstreamKind::WebSocket, started.elapsed());
+        let mut response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                connection_task.abort();
+                return Err(upstream_request_error(error));
+            }
+        };
+        if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+            self.metrics
+                .websocket_upgrade(crate::metrics::WsTransport::H2, false);
+            connection_task.abort();
+            return Err(ProxyError::BadGateway);
+        }
+        if !valid_websocket_upgrade(response.headers(), &key) {
+            self.metrics
+                .websocket_upgrade(crate::metrics::WsTransport::H2, false);
+            connection_task.abort();
+            return Err(ProxyError::BadGateway);
+        }
+        self.metrics
+            .websocket_upgrade(crate::metrics::WsTransport::H2, true);
+
+        // The bridge: on H2 the stream itself is delivered through
+        // hyper's upgrade mechanism once the 200 goes out; from there
+        // the pump is byte-for-byte the h1 tunnel.
+        let upstream = hyper::upgrade::on(&mut response);
+        let idle = config.server.websocket_idle_timeout;
+        let lifetime = config.server.websocket_max_lifetime;
+        let state = Arc::clone(&self);
+        state.active_tunnels.fetch_add(1, Ordering::Relaxed);
+        tokio::spawn(async move {
+            let _stream_permit = stream_permit;
+            let _upstream_permits = upstream_permits;
+            let _activity = activity;
+            // Hold the connection's upstream-wait slot for the life of
+            // the stream: an upgraded H2 stream bypasses the request
+            // bodies that otherwise mark the connection active, and a
+            // WebSocket is legitimately silent for minutes — the
+            // stream's own idle/lifetime timers govern it, not the
+            // connection idle reaper.
+            let _upstream_wait = upstream_wait;
+            let _guard = TunnelGuard {
+                state: Arc::clone(&state),
+            };
+            let mut shutdown = state.shutdown.subscribe();
+            tokio::select! {
+                result = timeout(lifetime, tunnel(downstream, upstream, idle)) => {
+                    match result {
+                        Ok(Ok(())) => debug!("WebSocket H2 tunnel closed"),
+                        Ok(Err(error)) => debug!(error = %error, "WebSocket H2 tunnel ended with an error"),
+                        Err(_) => debug!("WebSocket H2 tunnel reached its maximum lifetime"),
+                    }
+                }
+                _ = shutdown.recv() => debug!("WebSocket H2 tunnel closed during shutdown"),
+            }
+            connection_task.abort();
+        });
+
+        // 200, never 101: RFC 8441 answers with an ordinary success
+        // status and no content-length; the stream continues as the
+        // channel. The upstream's sub-protocol choice rides along;
+        // nothing else does.
+        let mut builder = Response::builder().status(StatusCode::OK);
+        if let Some(protocol) = response.headers().get(SEC_WEBSOCKET_PROTOCOL) {
+            builder = builder.header(SEC_WEBSOCKET_PROTOCOL, protocol);
+        }
+        builder = builder.extension(ProxiedUpstream(authority.to_string()));
+        let response = builder
+            .body(
+                http_body_util::Empty::new()
+                    .map_err(|never: std::convert::Infallible| match never {})
+                    .boxed(),
+            )
+            .map_err(|_| ProxyError::BadGateway)?;
+        Ok(response)
     }
 
     pub fn shutdown(&self) {
@@ -2469,6 +2744,123 @@ fn verified_client_ip(
     Ok(peer)
 }
 
+/// Per-connection budget of concurrent WebSocket streams (#16): one
+/// H2 connection can carry a hundred streams, so WebSocket capacity is
+/// capped per stream — per connection AND server-wide — and released
+/// at stream end, including on RST_STREAM.
+#[derive(Clone)]
+pub struct WsConnBudget(pub Arc<AtomicUsize>);
+
+/// The most WebSocket streams one connection may hold at once. H1
+/// upgrades are bounded by the connection limit itself; H2 is not, so
+/// this is the H2 WebSocket shape's bound.
+const MAX_WS_STREAMS_PER_CONN: usize = 8;
+/// Server-wide cap on concurrent H2 WebSocket streams, independent of
+/// the plain connection limit (an H2 connection is one connection
+/// however many streams it carries).
+const MAX_WS_STREAMS_GLOBAL: usize = 1024;
+
+/// A held H2 WebSocket stream slot (per-connection + global). Drop
+/// releases both: stream end, teardown, and refusal paths all return
+/// the capacity here.
+struct WsStreamPermit {
+    conn: Arc<AtomicUsize>,
+    state: Arc<AppState>,
+}
+
+impl WsStreamPermit {
+    fn acquire(conn: &WsConnBudget, state: &Arc<AppState>) -> Option<Self> {
+        if !try_increment(&state.ws_streams, MAX_WS_STREAMS_GLOBAL) {
+            return None;
+        }
+        if !try_increment(&conn.0, MAX_WS_STREAMS_PER_CONN) {
+            state.ws_streams.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(Self {
+            conn: Arc::clone(&conn.0),
+            state: Arc::clone(state),
+        })
+    }
+}
+
+/// CAS a counter up to a cap; false when the cap is reached.
+fn try_increment(counter: &AtomicUsize, max: usize) -> bool {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        if current >= max {
+            return false;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+impl Drop for WsStreamPermit {
+    fn drop(&mut self) {
+        self.conn.fetch_sub(1, Ordering::Relaxed);
+        self.state.ws_streams.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The H2 extended-CONNECT handoff (#16).
+struct WebSocketH2 {
+    request: Request<Incoming>,
+    /// The normalised config-route target — the same `upstream_uri`
+    /// the h1 path sends; rook and the upstream never disagree on an
+    /// authorised path.
+    uri: Uri,
+    base: Uri,
+    permits: UpstreamPermits,
+    activity: Option<ActivityGuard>,
+    upstream_wait: Option<UpstreamWaitGuard>,
+    conn_budget: WsConnBudget,
+    /// The config snapshot this request runs under (#14).
+    view: Arc<ConfigView>,
+}
+
+/// The RFC 8441 handshake checks: version 13 and the origin allowlist.
+/// No key exists on H2 (the stream itself is the channel, RFC 8441
+/// §5); the method was checked at the gate.
+fn validate_websocket_h2(
+    request: &Request<Incoming>,
+    route: &RouteConfig,
+) -> Result<(), ProxyError> {
+    if request
+        .headers()
+        .get(SEC_WEBSOCKET_VERSION)
+        .and_then(|value| value.to_str().ok())
+        != Some("13")
+    {
+        return Err(ProxyError::BadRequest);
+    }
+    websocket_origin_allowed(request, route)
+}
+
+/// The origin allowlist, shared by both transports.
+fn websocket_origin_allowed(
+    request: &Request<Incoming>,
+    route: &RouteConfig,
+) -> Result<(), ProxyError> {
+    if !route.origins.is_empty() {
+        let origin = request
+            .headers()
+            .get("origin")
+            .and_then(|value| value.to_str().ok());
+        if !origin.is_some_and(|origin| route.origins.iter().any(|allowed| allowed == origin)) {
+            return Err(ProxyError::Forbidden);
+        }
+    }
+    Ok(())
+}
+
 fn websocket_upgrade(request: &Request<Incoming>) -> Result<bool, ProxyError> {
     let connection_upgrade = connection_has_upgrade(request.headers());
     let upgrade = request.headers().get(UPGRADE);
@@ -2514,16 +2906,7 @@ fn validate_websocket(request: &Request<Incoming>, route: &RouteConfig) -> Resul
     if !valid_key {
         return Err(ProxyError::BadRequest);
     }
-    if !route.origins.is_empty() {
-        let origin = request
-            .headers()
-            .get("origin")
-            .and_then(|value| value.to_str().ok());
-        if !origin.is_some_and(|origin| route.origins.iter().any(|allowed| allowed == origin)) {
-            return Err(ProxyError::Forbidden);
-        }
-    }
-    Ok(())
+    websocket_origin_allowed(request, route)
 }
 
 fn prepare_request(
@@ -2788,6 +3171,41 @@ async fn tunnel(
     let upstream_to_client = copy_with_idle(upstream_read, downstream_write, idle);
     let _ = tokio::join!(client_to_upstream, upstream_to_client);
     Ok(())
+}
+
+/// A fresh 128-bit value, base64'd: the h1 handshake key rook
+/// generates for an H2-originated WebSocket (RFC 8441 has no key to
+/// forward). The key is OURS — rook generates it and verifies the 101
+/// accept against it — so the property that matters is uniqueness (a
+/// confused cache or wrong server must never match), not secrecy
+/// (RFC 6455 §4.1). A process-boot salt (OS-random via RandomState)
+/// mixed with time and a per-process counter gives a fresh value per
+/// attempt, portably and without unsafe.
+fn fresh_websocket_key() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    static SALT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let salt = *SALT.get_or_init(|| {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(std::process::id().into());
+        hasher.finish()
+    });
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut bytes = [0u8; 16];
+    for (half, seed) in bytes
+        .chunks_mut(8)
+        .zip([salt ^ nanos, salt.rotate_left(32) ^ counter])
+    {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(seed ^ counter);
+        half.copy_from_slice(&hasher.finish().to_le_bytes());
+    }
+    BASE64.encode(bytes)
 }
 
 async fn copy_with_idle<R, W>(mut reader: R, mut writer: W, idle: Duration) -> std::io::Result<()>
