@@ -1797,6 +1797,8 @@ impl AppState {
         }
 
         let (base, permits) = self.select_upstream(route, client_ip, &view.health)?;
+        let uri = upstream_uri(&base, &path, request.uri().query())
+            .map_err(|_| ProxyError::BadRequest)?;
         if h2_ws {
             // The H2 path builds its own upstream handshake (h1
             // Upgrade, RFC 8441 §6) and must take the raw request —
@@ -1809,6 +1811,7 @@ impl AppState {
             return self
                 .proxy_websocket_h2(WebSocketH2 {
                     request,
+                    uri,
                     base,
                     permits,
                     activity,
@@ -1818,8 +1821,6 @@ impl AppState {
                 })
                 .await;
         }
-        let uri = upstream_uri(&base, &path, request.uri().query())
-            .map_err(|_| ProxyError::BadRequest)?;
         let downstream_upgrade = upgrade.then(|| hyper::upgrade::on(&mut request));
         let connection_lease = upgrade
             .then(|| request.extensions().get::<ConnectionLease>().cloned())
@@ -2340,6 +2341,7 @@ impl AppState {
     async fn proxy_websocket_h2(self: Arc<Self>, handoff: WebSocketH2) -> ProxyResult {
         let WebSocketH2 {
             request,
+            uri,
             base,
             permits: upstream_permits,
             activity,
@@ -2348,7 +2350,6 @@ impl AppState {
             view,
         } = handoff;
         let config = &view.config;
-        let _upstream_wait = upstream_wait;
         // The stream slot is the H2 lease: per-connection and global
         // caps, released at stream end (RST_STREAM included).
         let Some(stream_permit) = WsStreamPermit::acquire(&conn_budget, &self) else {
@@ -2419,12 +2420,7 @@ impl AppState {
         let (mut parts, _body) = request.into_parts();
         let key = fresh_websocket_key();
         parts.method = Method::GET;
-        parts.uri = parts
-            .uri
-            .path_and_query()
-            .cloned()
-            .map(Uri::from)
-            .ok_or(ProxyError::BadRequest)?;
+        parts.uri = uri;
         parts.headers.remove(HOST);
         parts.headers.insert(
             HOST,
@@ -2488,6 +2484,13 @@ impl AppState {
             let _stream_permit = stream_permit;
             let _upstream_permits = upstream_permits;
             let _activity = activity;
+            // Hold the connection's upstream-wait slot for the life of
+            // the stream: an upgraded H2 stream bypasses the request
+            // bodies that otherwise mark the connection active, and a
+            // WebSocket is legitimately silent for minutes — the
+            // stream's own idle/lifetime timers govern it, not the
+            // connection idle reaper.
+            let _upstream_wait = upstream_wait;
             let _guard = TunnelGuard {
                 state: Arc::clone(&state),
             };
@@ -2810,6 +2813,10 @@ impl Drop for WsStreamPermit {
 /// The H2 extended-CONNECT handoff (#16).
 struct WebSocketH2 {
     request: Request<Incoming>,
+    /// The normalised config-route target — the same `upstream_uri`
+    /// the h1 path sends; rook and the upstream never disagree on an
+    /// authorised path.
+    uri: Uri,
     base: Uri,
     permits: UpstreamPermits,
     activity: Option<ActivityGuard>,

@@ -7392,7 +7392,12 @@ mod ws_h2 {
         recv_exact(&mut recv, UPSTREAM_BYTES).await;
 
         let upstream_request = timeout(IO_TIMEOUT, request_rx).await.unwrap().unwrap();
-        assert_eq!(upstream_request.request_line, "GET /ws HTTP/1.1");
+        // The raw h1 conn speaks absolute-form (the same shape the h1
+        // WebSocket path has always sent; RFC 7230 §5.3.2).
+        assert_eq!(
+            upstream_request.request_line,
+            format!("GET http://{upstream}/ws HTTP/1.1")
+        );
         assert_eq!(upstream_request.header_values("upgrade"), ["websocket"]);
         // A FRESH key: the H2 handshake carried none, and the accept
         // was verified against the one rook generated.
@@ -7461,6 +7466,180 @@ mod ws_h2 {
         let (response, _send) =
             extended_connect(&mut connection.client, "/ws", Some("websocket")).await;
         assert_eq!(response.status(), 403);
+        assert!(
+            timeout(Duration::from_millis(500), request_rx)
+                .await
+                .is_err()
+        );
+    }
+
+    /// The normalized path is what the upstream sees: rook routes and
+    /// authorises on the normalized form, so the upstream handshake
+    /// must carry it too — never the raw one.
+    #[tokio::test]
+    async fn extended_connect_forwards_the_normalized_path() {
+        let certificate = TestCertificate::generate("example.com");
+        let (upstream, request_rx, _upstream_task) = spawn_ws_accept_echo_upstream().await;
+        let rook = spawn_ws_h2_rook(upstream, &certificate, "", "websocket = true").await;
+        let mut connection = connect_h2(rook.https_addr, &certificate).await;
+        // %77 = 'w', %73 = 's': the client asks for /%77%73, rook
+        // normalizes to /ws, and /ws is what reaches the upstream.
+        let (response, mut send) =
+            extended_connect(&mut connection.client, "/%77%73", Some("websocket")).await;
+        assert_eq!(response.status(), 200);
+        send.send_data(Bytes::from_static(CLIENT_BYTES), false)
+            .unwrap();
+        let upstream_request = timeout(IO_TIMEOUT, request_rx).await.unwrap().unwrap();
+        assert_eq!(
+            upstream_request.request_line,
+            format!("GET http://{upstream}/ws HTTP/1.1")
+        );
+    }
+
+    /// A silent H2 WebSocket dies at the idle timeout even while the
+    /// CONNECTION is kept healthy with PINGs — PING frames are not
+    /// stream traffic and never credit the idle timer. The connection
+    /// itself must still be usable afterwards.
+    #[tokio::test]
+    async fn silent_stream_times_out_despite_connection_pings() {
+        let certificate = TestCertificate::generate("example.com");
+        let (upstream, _guard) = spawn_ws_accept_hold_upstream().await;
+        let rook = spawn_ws_h2_rook(upstream, &certificate, "", "websocket = true").await;
+
+        let stream = timeout(
+            IO_TIMEOUT,
+            connect_tls(rook.https_addr, "example.com", tls13_h2(&certificate)),
+        )
+        .await
+        .expect("TLS handshake timed out")
+        .unwrap();
+        let (mut client, mut connection) = h2::client::handshake(stream).await.unwrap();
+        let mut ping_pong = connection.ping_pong().expect("ping_pong already taken");
+        let connection_task = tokio::spawn(async move {
+            connection.await.unwrap();
+        });
+        let _connection_task = TaskGuard(connection_task);
+
+        // Hold a completely silent WebSocket stream open.
+        let (_response, _send) = extended_connect(&mut client, "/ws", Some("websocket")).await;
+        assert_eq!(_response.status(), 200);
+        let mut recv = _response.into_body();
+
+        // Ping every 400 ms from a serial task (h2 allows one
+        // outstanding ping at a time) until the server kills the
+        // stream. The config's websocket_idle_timeout is 2s; PINGs
+        // must not delay it past the test's own patience.
+        let pinger = tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_millis(400)).await;
+                if ping_pong.ping(h2::Ping::opaque()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let _pinger = TaskGuard(pinger);
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(10);
+        let mut stream_dead = false;
+        while Instant::now() < deadline {
+            match timeout(deadline - Instant::now(), recv.data()).await {
+                Ok(None) | Ok(Some(Err(_))) => {
+                    stream_dead = true;
+                    break;
+                }
+                Ok(Some(Ok(chunk))) => {
+                    let _ = recv.flow_control().release_capacity(chunk.len());
+                }
+                Err(_) => break,
+            }
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            stream_dead,
+            "silent stream outlived 10s despite idle timeout of 2s"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(1500) && elapsed < Duration::from_secs(10),
+            "stream died after {elapsed:?}, expected ~2s idle timeout"
+        );
+
+        // The connection itself is alive and serving: a new stream on
+        // the same connection succeeds immediately.
+        let (response, _send) = extended_connect(&mut client, "/ws", Some("websocket")).await;
+        assert_eq!(response.status(), 200);
+    }
+
+    /// An active H2 WebSocket dies at the max lifetime even while body
+    /// bytes keep the idle timer reset — the lifetime cap is not
+    /// buyable with traffic.
+    #[tokio::test]
+    async fn active_stream_dies_at_max_lifetime() {
+        let certificate = TestCertificate::generate("example.com");
+        let (upstream, _guard) = spawn_ws_accept_hold_upstream().await;
+        let rook = spawn_ws_h2_rook(upstream, &certificate, "", "websocket = true").await;
+        let mut connection = connect_h2(rook.https_addr, &certificate).await;
+        let (response, mut send) =
+            extended_connect(&mut connection.client, "/ws", Some("websocket")).await;
+        assert_eq!(response.status(), 200);
+        let mut recv = response.into_body();
+
+        // websocket_max_lifetime is 5s in the test config; feed a byte
+        // every 500 ms so the idle timer never fires, and expect the
+        // lifetime cap at ~5s.
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(10);
+        let mut stream_dead = false;
+        while Instant::now() < deadline {
+            if send.send_data(Bytes::from_static(b"x"), false).is_err() {
+                stream_dead = true;
+                break;
+            }
+            match timeout(Duration::from_millis(500), recv.data()).await {
+                Ok(None) | Ok(Some(Err(_))) => {
+                    stream_dead = true;
+                    break;
+                }
+                Ok(Some(Ok(chunk))) => {
+                    let _ = recv.flow_control().release_capacity(chunk.len());
+                }
+                Err(_) => {}
+            }
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            stream_dead,
+            "active stream outlived 10s despite lifetime of 5s"
+        );
+        assert!(
+            elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(10),
+            "stream died after {elapsed:?}, expected ~5s max lifetime"
+        );
+    }
+
+    /// Hop headers on an otherwise-valid CONNECT are refused. On h2
+    /// the protocol layer strips them (RFC 7540 §8.1.2.2), so the
+    /// reachable surface is h1: a CONNECT carrying the full WebSocket
+    /// upgrade shape gets the same loud 400 as any other non-extended
+    /// CONNECT, before routing and before any dial.
+    #[tokio::test]
+    async fn connect_with_hop_headers_is_refused() {
+        let certificate = TestCertificate::generate("example.com");
+        let (upstream, request_rx, _upstream_task) =
+            spawn_websocket_upstream(WebSocketBehavior::Tunnel).await;
+        let rook = spawn_ws_h2_rook(upstream, &certificate, "", "websocket = true").await;
+        let response = send_request(
+            rook.http_addr,
+            "CONNECT /ws HTTP/1.1
+Host: example.com
+Connection: keep-alive, Upgrade
+Upgrade: websocket
+Sec-WebSocket-Version: 13
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+
+",
+        )
+        .await;
+        assert_eq!(response.status, 400);
         assert!(
             timeout(Duration::from_millis(500), request_rx)
                 .await
