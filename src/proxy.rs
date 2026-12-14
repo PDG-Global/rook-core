@@ -669,7 +669,9 @@ impl std::error::Error for UpstreamTlsError {
 /// An upstream connection: plain TCP, or TLS over it (#17).
 pub enum UpstreamStream {
     Plain(TcpStream),
-    Tls(tokio_rustls::client::TlsStream<TcpStream>),
+    // Boxed: the TLS state dwarfs the plain variant and connections are
+    // not churned hot enough to feel one indirection.
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
 
 impl UpstreamStream {
@@ -779,7 +781,15 @@ impl tower_service::Service<Uri> for GuardedConnector {
                     // every https upstream.
                     let name = match &policy.server_name {
                         Some(name) => name.clone(),
-                        None => uri.host().unwrap_or_default().to_owned(),
+                        None => {
+                            // Uri::host keeps IPv6 brackets ("[::1]");
+                            // ServerName wants the bare literal.
+                            let host = uri.host().unwrap_or_default();
+                            host.strip_prefix('[')
+                                .and_then(|host| host.strip_suffix(']'))
+                                .unwrap_or(host)
+                                .to_owned()
+                        }
                     };
                     let server_name = rustls::pki_types::ServerName::try_from(name.clone())
                         .map_err(|_| {
@@ -795,7 +805,7 @@ impl tower_service::Service<Uri> for GuardedConnector {
                         .connect(server_name, stream)
                         .await
                         .map_err(UpstreamTlsError)?;
-                    UpstreamStream::Tls(stream)
+                    UpstreamStream::Tls(Box::new(stream))
                 }
                 None => UpstreamStream::Plain(stream),
             };

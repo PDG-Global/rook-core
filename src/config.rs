@@ -2118,7 +2118,7 @@ upstreams = ["http://127.0.0.1"]
         // https://EXAMPLE.com:443 and https://example.com are the same
         // upstream identity; different TLS settings must conflict.
         let conflict = "[[sites]]\nhosts = ['example.com']\n[[sites.routes]]\nprefix = '/'\nupstreams = ['https://EXAMPLE.com:443']\n[sites.routes.upstream_tls]\ntls12 = true\n[[sites.routes]]\nprefix = '/x'\nupstreams = ['https://example.com']\n";
-        let error = Config::parse(&conflict).unwrap_err().to_string();
+        let error = Config::parse(conflict).unwrap_err().to_string();
         assert!(error.contains("different TLS settings"), "{error}");
         // Same settings on both routes: fine.
         let same = conflict.replace(

@@ -5968,7 +5968,8 @@ async fn sighup_refuses_a_listen_change_by_name() {
 
 /// A tiny CA: self-signed CA:TRUE root + leaf issuance via openssl.
 struct TestCa {
-    directory: tempfile::TempDir,
+    // Held for Drop: the tempdir must outlive every issuance.
+    _directory: tempfile::TempDir,
     cert_pem: std::path::PathBuf,
     key_pem: std::path::PathBuf,
 }
@@ -6005,7 +6006,7 @@ impl TestCa {
             String::from_utf8_lossy(&output.stderr)
         );
         Self {
-            directory,
+            _directory: directory,
             cert_pem,
             key_pem,
         }
@@ -6013,35 +6014,33 @@ impl TestCa {
 
     /// Issue a leaf for `host` (DNS SAN). `expired` backdates validity.
     fn issue(&self, host: &str, expired: bool) -> TestCertificate {
+        self.issue_with_san(&format!("DNS:{host}"), expired)
+    }
+
+    /// Issue a leaf for an IP literal (IP SAN) — the F3 pin shape.
+    fn issue_ip(&self, ip: &str) -> TestCertificate {
+        self.issue_with_san(&format!("IP:{ip}"), false)
+    }
+
+    fn issue_with_san(&self, san: &str, expired: bool) -> TestCertificate {
         let directory = tempfile::tempdir().unwrap();
         let cert_path = directory.path().join("certificate.pem");
         let key_path = directory.path().join("key.pem");
         let csr_path = directory.path().join("request.csr");
-        for (args, what) in [(
-            vec![
-                "req".to_owned(),
-                "-new".to_owned(),
-                "-newkey".to_owned(),
-                "rsa:2048".to_owned(),
-                "-sha256".to_owned(),
-                "-nodes".to_owned(),
-                "-subj".to_owned(),
-                format!("/CN={host}"),
-                "-addext".to_owned(),
-                format!("subjectAltName=DNS:{host}"),
-                "-keyout".to_owned(),
-                key_path.display().to_string(),
-                "-out".to_owned(),
-                csr_path.display().to_string(),
-            ],
-            "CSR",
-        )] {
-            let output = std::process::Command::new("openssl")
-                .args(&args)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "openssl {what} failed");
-        }
+        let output = std::process::Command::new("openssl")
+            .args([
+                "req", "-new", "-newkey", "rsa:2048", "-sha256", "-nodes", "-subj",
+            ])
+            .arg(format!("/CN={san}"))
+            .arg("-addext")
+            .arg(format!("subjectAltName={san}"))
+            .arg("-keyout")
+            .arg(&key_path)
+            .arg("-out")
+            .arg(&csr_path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "openssl CSR failed");
         let new_certs = directory.path().join("newcerts");
         std::fs::create_dir(&new_certs).unwrap();
         let index = directory.path().join("index.txt");
@@ -6473,4 +6472,177 @@ async fn sighup_reload_swaps_upstream_ca() {
     )
     .await;
     assert_eq!(reloaded.status, 200, "the reloaded view trusts CA B");
+}
+
+// F1: TWO-upstream cross-CA scoping. Route one trusts CA A; route two trusts
+// ONLY CA B, and its upstream presents a cert minted by CA A. Trust must not
+// leak across upstreams (a single-route cross-CA pin passes even with a
+// global root store).
+#[tokio::test]
+async fn https_upstream_ca_scoping_two_upstreams() {
+    let ca_a = TestCa::new();
+    let ca_b = TestCa::new();
+    let cert_a = ca_a.issue(BACKEND_NAME, false);
+    let (up1, _g1) = spawn_tls_upstream(&cert_a, false, None).await;
+    // Upstream 2 presents a cert minted by CA A, but its route trusts ONLY ca_file B.
+    let cert_cross = ca_a.issue("other-backend.test", false);
+    let (up2, _g2) = spawn_tls_upstream(&cert_cross, false, None).await;
+    let addr = free_addr().await;
+    let input = format!(
+        r#"
+[server]
+listen = "{addr}"
+header_read_timeout = 1
+request_timeout = 2
+upstream_connect_timeout = 1
+idle_timeout = 1
+websocket_idle_timeout = 2
+websocket_max_lifetime = 5
+shutdown_drain = 1
+
+[[sites]]
+hosts = ["example.com"]
+
+[[sites.routes]]
+prefix = "/one"
+upstreams = ["https://{up1}"]
+[sites.routes.upstream_tls]
+ca_file = "{ca_a}"
+server_name = "{BACKEND_NAME}"
+
+[[sites.routes]]
+prefix = "/two"
+upstreams = ["https://{up2}"]
+[sites.routes.upstream_tls]
+ca_file = "{ca_b}"
+server_name = "other-backend.test"
+"#,
+        ca_a = ca_a.cert_pem.display(),
+        ca_b = ca_b.cert_pem.display(),
+    );
+    let config = Config::parse(&input).unwrap();
+    let task = tokio::spawn(async move {
+        server::run(
+            config,
+            std::path::PathBuf::from("rookd.toml"),
+            String::new(),
+        )
+        .await
+        .unwrap();
+    });
+    let deadline = Instant::now() + IO_TIMEOUT;
+    loop {
+        if let Ok(Ok(stream)) = timeout(Duration::from_millis(50), TcpStream::connect(addr)).await {
+            drop(stream);
+            break;
+        }
+        assert!(Instant::now() < deadline, "rookd did not start");
+        sleep(Duration::from_millis(10)).await;
+    }
+    let _guard = TaskGuard(task);
+    let ok = send_request(
+        addr,
+        "GET /one HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(ok.status, 200, "route one trusts CA A and must serve");
+    let cross = send_request(
+        addr,
+        "GET /two HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(
+        cross.status, 502,
+        "CA A trusted on route one must NOT verify route two's upstream"
+    );
+}
+
+// F2: ca_file goes bad on disk -> SIGHUP must fail the WHOLE reload and the
+// OLD view must keep serving (design point 4; load-time validation unit pin
+// alone does not exercise the reload path).
+#[cfg(unix)]
+#[tokio::test]
+async fn sighup_bad_ca_file_keeps_old_view() {
+    let ca = TestCa::new();
+    let cert = ca.issue(BACKEND_NAME, false);
+    let (upstream, _guard) = spawn_tls_upstream(&cert, false, None).await;
+    let listen = free_addr().await;
+    let config_dir = tempfile::tempdir().unwrap();
+    let config_path = config_dir.path().join("rookd.toml");
+    std::fs::write(
+        &config_path,
+        https_upstream_config(
+            listen,
+            upstream,
+            &tls_settings(&ca, Some(BACKEND_NAME), false),
+        ),
+    )
+    .unwrap();
+    let binary = env!("CARGO_BIN_EXE_rookd");
+    let mut command = Command::new(binary);
+    command.arg("--config").arg(&config_path);
+    command
+        .env("RUST_LOG", "info")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child_proc = command.spawn().unwrap();
+    let stdout = child_proc.stdout.take().unwrap();
+    let (log_tx, logs) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = log_tx.send(line);
+        }
+    });
+    let mut child = ChildRook {
+        addr: listen,
+        child: child_proc,
+        logs,
+        _config_dir: config_dir,
+    };
+    wait_for_child_log(&mut child, "Rook HTTP is listening").await;
+    let ok = send_request(
+        child.addr,
+        "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(ok.status, 200, "CA verifies before corruption");
+    std::fs::write(&ca.cert_pem, "this is not PEM").unwrap();
+    sighup(&child).await;
+    wait_for_child_log(&mut child, "reload failed; running config unchanged").await;
+    let after = send_request(
+        child.addr,
+        "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(
+        after.status, 200,
+        "old view must keep serving through the failed reload"
+    );
+}
+
+// F3: an IPv6-literal upstream URL with NO server_name verifies against the
+// certificate's IP SAN — Uri::host keeps the brackets, the connector strips
+// them before ServerName::try_from (pki-types rejects bracketed literals).
+#[tokio::test]
+async fn https_upstream_ipv6_literal_verifies_ip_san() {
+    let ca = TestCa::new();
+    let cert = ca.issue_ip("::1");
+    let (upstream, _guard) =
+        spawn_tls_upstream(&cert, false, Some("[::1]:0".parse().unwrap())).await;
+    // URL host is [::1]; no server_name: the bare ::1 must be verified
+    // against the IP SAN.
+    let settings = format!(
+        "[sites.routes.upstream_tls]\nca_file = \"{}\"\n",
+        ca.cert_pem.display()
+    );
+    let server = spawn_rook_https(upstream, &settings).await;
+    let response = send_request(
+        server.addr,
+        "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(
+        response.status, 200,
+        "IP-literal upstream must verify against the IP SAN"
+    );
 }
