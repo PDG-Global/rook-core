@@ -120,6 +120,15 @@ pub async fn run(
 
     let acme_tasks = Arc::new(crate::reload::AcmeTasks::default());
     let mut servers = JoinSet::new();
+    // Active upstream health probing (#15): opt-in via [server.health]
+    // interval; the loop reads the live view each tick, so reloads apply
+    // without task churn.
+    {
+        let view = state.view_handle();
+        let shutdown = state.subscribe_shutdown();
+        tokio::spawn(crate::health::run_health_probes(view, shutdown));
+    }
+
     servers.spawn(run_http(Arc::clone(&state)));
     if config.metrics.enabled {
         servers.spawn(run_metrics(Arc::clone(&state)));

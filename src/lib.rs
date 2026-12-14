@@ -24,6 +24,7 @@ pub mod body;
 pub mod certificates;
 pub mod config;
 pub mod framing;
+pub mod health;
 pub mod io;
 pub mod limit;
 pub mod metrics;

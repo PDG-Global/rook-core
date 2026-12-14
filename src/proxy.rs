@@ -891,6 +891,9 @@ pub struct ConfigView {
     /// snapshot — and a missing/unparseable ca_file fails the whole
     /// reload, never a half-applied one.
     upstream_tls: HashMap<String, UpstreamTlsPolicy>,
+    /// Upstream health state (#15); carried across reloads for
+    /// unchanged authorities (same rule as strike trackers, #14).
+    health: crate::health::HealthTable,
 }
 
 /// One upstream authority's TLS policy (#17): the client config (roots
@@ -1189,18 +1192,34 @@ impl ConfigView {
                 }
             }
         }
+        let health = crate::health::HealthTable::build(
+            &config,
+            previous.map(|view: &ConfigView| &view.health),
+        );
+        // The scrape set follows the live view: removed upstreams stop
+        // rendering, carried entries keep their counters.
+        metrics.set_health_entries(health.entries().clone());
         Ok(Self {
             config,
             sites,
             upstream_tls,
+            health,
         })
     }
 }
 
 impl ConfigView {
+    pub(crate) fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub(crate) fn health(&self) -> &crate::health::HealthTable {
+        &self.health
+    }
+
     /// The TLS policy for an upstream authority, if the upstream is
     /// configured https.
-    fn upstream_tls_policy(&self, uri: &http::Uri) -> Option<UpstreamTlsPolicy> {
+    pub(crate) fn upstream_tls_policy(&self, uri: &http::Uri) -> Option<UpstreamTlsPolicy> {
         let key = crate::config::upstream_authority_key(uri)?;
         self.upstream_tls.get(&key).cloned()
     }
@@ -1305,6 +1324,12 @@ impl AppState {
     /// The live config snapshot. Per REQUEST (not per connection), so a
     /// reload that adds a deny rule blocks the denied client's next
     /// request even on an open keep-alive connection (#14); wait-free.
+    /// The shared view handle (#15 probes read the same pointer the
+    /// request path routes through).
+    pub fn view_handle(&self) -> Arc<arc_swap::ArcSwap<ConfigView>> {
+        Arc::clone(&self.view)
+    }
+
     pub fn view(&self) -> arc_swap::Guard<Arc<ConfigView>> {
         self.view.load()
     }
@@ -1718,7 +1743,7 @@ impl AppState {
             return Err(ProxyError::BodyTooLarge);
         }
 
-        let (base, permits) = self.select_upstream(route, client_ip)?;
+        let (base, permits) = self.select_upstream(route, client_ip, &view.health)?;
         let uri = upstream_uri(&base, &path, request.uri().query())
             .map_err(|_| ProxyError::BadRequest)?;
         let downstream_upgrade = upgrade.then(|| hyper::upgrade::on(&mut request));
@@ -1783,19 +1808,37 @@ impl AppState {
         &self,
         route: &Route,
         client_ip: IpAddr,
+        health: &crate::health::HealthTable,
     ) -> Result<(Uri, UpstreamPermits), ProxyError> {
-        for _ in 0..route.config.upstreams.len() {
-            let index = route.next_upstream_index();
-            if let Some(global) = self.upstreams.acquire(route.id, index)
-                && let Some(client) = self.client_upstreams.acquire(client_ip, route.id, index)
-            {
-                return Ok((
-                    route.config.upstreams[index].clone(),
-                    UpstreamPermits {
-                        _global: global,
-                        _client: client,
-                    },
-                ));
+        // Two passes (#15): first skipping upstreams marked down; if
+        // every candidate is down, FAIL OPEN and try anyway — a probe
+        // blind spot must never blackhole a site, and the attempt still
+        // runs full TLS verification (health state never relaxes it).
+        for respect_marks in [true, false] {
+            let mut any_skipped = false;
+            for _ in 0..route.config.upstreams.len() {
+                let index = route.next_upstream_index();
+                if respect_marks && health.is_down(&route.config.upstreams[index]) {
+                    any_skipped = true;
+                    continue;
+                }
+                if let Some(global) = self.upstreams.acquire(route.id, index)
+                    && let Some(client) = self.client_upstreams.acquire(client_ip, route.id, index)
+                {
+                    return Ok((
+                        route.config.upstreams[index].clone(),
+                        UpstreamPermits {
+                            _global: global,
+                            _client: client,
+                        },
+                    ));
+                }
+            }
+            if !any_skipped {
+                // Nothing was skipped for health: a second pass would
+                // repeat the same acquire attempts. The limiter, not
+                // health, is the constraint.
+                break;
             }
         }
         Err(ProxyError::UpstreamUnavailable)
@@ -2020,7 +2063,21 @@ impl AppState {
         // data point (Harry).
         self.metrics
             .upstream_latency(crate::metrics::UpstreamKind::Http, started.elapsed());
-        let response = response?.map_err(upstream_client_error)?;
+        let response = match response {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                // Passive health marking (#15): connect-class failures
+                // (TCP refused/timeout, TLS handshake — the upstream
+                // never spoke) mark the upstream down for the cooldown.
+                // A response — even a 500 — never marks: it answered.
+                if error.is_connect() {
+                    view.health
+                        .mark_down(&upstream, view.config.server.upstream_down_cooldown);
+                }
+                return Err(upstream_client_error(error));
+            }
+            Err(elapsed) => return Err(elapsed),
+        };
         let mut response = map_response(
             response,
             config.server.idle_timeout,
