@@ -50,5 +50,5 @@ async fn main() -> Result<()> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
-    server::run(config).await
+    server::run(config, cli.config).await
 }

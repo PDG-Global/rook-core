@@ -913,6 +913,14 @@ impl ConfigView {
     /// not unban banned clients (#14); a site whose strike rules changed
     /// is rebuilt fresh, which resets its strike state (logged by the
     /// reload orchestrator).
+    pub(crate) fn build_for_reload(
+        config: Arc<Config>,
+        metrics: &crate::metrics::Metrics,
+        previous: &ConfigView,
+    ) -> Self {
+        Self::build(config, metrics, Some(previous))
+    }
+
     fn build(
         config: Arc<Config>,
         metrics: &crate::metrics::Metrics,
@@ -1103,6 +1111,13 @@ impl AppState {
     /// addresses and timeouts once.
     pub fn config_snapshot(&self) -> Arc<Config> {
         self.view.load_full().config.clone()
+    }
+
+    /// Swap the live config view (#14). The reload orchestrator builds
+    /// the new view fully before calling this; the swap itself is one
+    /// pointer store, so requests never observe a half-built world.
+    pub(crate) fn swap_view(&self, view: ConfigView) {
+        self.view.store(Arc::new(view));
     }
 
     /// Open WebSocket tunnels, for the metrics endpoint.

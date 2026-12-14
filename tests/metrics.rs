@@ -124,7 +124,9 @@ async fn wait_for(addr: SocketAddr, task: &JoinHandle<()>) -> bool {
 async fn spawn_rook(config: String, addr: SocketAddr, metrics: SocketAddr) -> Rook {
     let config = Config::parse(&config).unwrap();
     let task = tokio::spawn(async move {
-        server::run(config).await.unwrap();
+        server::run(config, std::path::PathBuf::from("rookd.toml"))
+            .await
+            .unwrap();
     });
     assert!(wait_for(addr, &task).await, "main listener did not come up");
     assert!(

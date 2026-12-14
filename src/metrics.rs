@@ -105,6 +105,10 @@ struct Inner {
     connections_active: [AtomicU64; 2],
     requests: AtomicU64,
     responses_by_class: [AtomicU64; 5],
+    /// Config reload attempts by result: applied / refused / failed
+    /// (#14). A climbing refused+failed pair means an operator is
+    /// pushing configs that never take effect.
+    config_reloads: [AtomicU64; 3],
     tls_handshake_failures: AtomicU64,
     upstream_failures: AtomicU64,
     /// Requests retried once on a fresh connection after a pooled
@@ -189,6 +193,17 @@ impl Metrics {
 
     pub fn request(&self) {
         self.inner.requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A config reload attempt finished (#14): result is "applied",
+    /// "refused" or "failed".
+    pub fn config_reload(&self, result: &str) {
+        let slot = match result {
+            "applied" => 0,
+            "refused" => 1,
+            _ => 2,
+        };
+        self.inner.config_reloads[slot].fetch_add(1, Ordering::Relaxed);
     }
 
     /// A response went out; counted by status class.
@@ -310,6 +325,17 @@ impl Metrics {
             "# HELP rook_access_log_dropped_total Access-log entries dropped (queue full or disk error); audit entries were lost.\n# TYPE rook_access_log_dropped_total counter\nrook_access_log_dropped_total {}",
             inner.access_log_dropped.load(Ordering::Relaxed)
         );
+
+        out.push_str("# HELP rook_config_reloads_total Config reload attempts, by result (#14).\n");
+        out.push_str("# TYPE rook_config_reloads_total counter\n");
+        for (result, slot) in [("applied", 0), ("refused", 1), ("failed", 2)] {
+            let _ = writeln!(
+                out,
+                "rook_config_reloads_total{{result=\"{}\"}} {}",
+                result,
+                inner.config_reloads[slot].load(Ordering::Relaxed)
+            );
+        }
 
         out.push_str("# HELP rook_responses_total Responses sent, by status class.\n");
         out.push_str("# TYPE rook_responses_total counter\n");

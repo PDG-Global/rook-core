@@ -29,6 +29,7 @@ pub mod limit;
 pub mod metrics;
 pub mod path;
 pub mod proxy;
+pub mod reload;
 pub mod server;
 pub mod static_files;
 pub mod strike;
