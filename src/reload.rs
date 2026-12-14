@@ -223,6 +223,7 @@ pub fn reload_once(
         // consistent snapshot either way.
         world.store(new_world.map(Arc::new));
         state.swap_view(view);
+        reconcile_acme(acme, &state.view().config.sites, state, world, trust);
         Ok(ReloadOutcome::Applied)
     })();
     let attempt = attempt.unwrap_or_else(ReloadOutcome::Failed);
@@ -267,7 +268,6 @@ pub async fn run_sighup(
         tokio::select! {
             _ = sighup.recv() => {
                 reload_once(&config_path, &state, &world, &acme, &trust, &state.metrics);
-                reconcile_acme(&acme, &state.view().config.sites, &state, &world, &trust);
             }
             _ = shutdown.recv() => return,
         }

@@ -2780,3 +2780,82 @@ mod early_answer_tests {
         assert!(!reset_for_request_head(true, false, b"upload body bytes"));
     }
 }
+
+#[cfg(test)]
+mod reload_carry_tests {
+    //! #14: a reload must not reset live strike/ban state when the
+    //! site's strike rules are unchanged; a rules change rebuilds the
+    //! tracker (state resets — logged by the orchestrator).
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+
+    fn config_with_strike_threshold(threshold: u32) -> Config {
+        Config::parse(&format!(
+            "[[sites]]\nhosts = ['example.com']\n[sites.strikes]\nenabled = true\nlog_only = false\nthreshold = {threshold}\nwindow_secs = 60\nban_secs = 300\n[[sites.routes]]\nprefix = '/'\nupstreams = ['http://127.0.0.1:8080']\n"
+        ))
+        .unwrap()
+    }
+
+    fn metrics() -> crate::metrics::Metrics {
+        crate::metrics::Metrics::with_access_log_dropped(Arc::new(AtomicU64::new(0)))
+    }
+
+    fn banned_client(view: &ConfigView) -> std::net::IpAddr {
+        let site = view.sites.get("example.com").unwrap();
+        let tracker = site.strikes.clone().expect("strikes enabled");
+        let ip: std::net::IpAddr = "203.0.113.9".parse().unwrap();
+        // threshold = 1: one strike bans.
+        tracker.strike(ip, crate::strike::StrikeReason::MalformedRequest);
+        assert!(tracker.is_banned(ip), "client banned before the reload");
+        ip
+    }
+
+    #[test]
+    fn a_reload_with_unchanged_strike_rules_keeps_the_ban() {
+        let metrics = metrics();
+        let view = ConfigView::build(Arc::new(config_with_strike_threshold(1)), &metrics, None);
+        let ip = banned_client(&view);
+
+        let reloaded = ConfigView::build_for_reload(
+            Arc::new(config_with_strike_threshold(1)),
+            &metrics,
+            &view,
+        );
+        let tracker = reloaded
+            .sites
+            .get("example.com")
+            .unwrap()
+            .strikes
+            .as_ref()
+            .unwrap();
+        assert!(
+            tracker.is_banned(ip),
+            "a routine reload must not unban a banned client"
+        );
+    }
+
+    #[test]
+    fn a_reload_with_changed_strike_rules_rebuilds_the_tracker() {
+        let metrics = metrics();
+        let view = ConfigView::build(Arc::new(config_with_strike_threshold(1)), &metrics, None);
+        let ip = banned_client(&view);
+
+        let reloaded = ConfigView::build_for_reload(
+            Arc::new(config_with_strike_threshold(5)),
+            &metrics,
+            &view,
+        );
+        let tracker = reloaded
+            .sites
+            .get("example.com")
+            .unwrap()
+            .strikes
+            .as_ref()
+            .unwrap();
+        assert!(
+            !tracker.is_banned(ip),
+            "changed strike rules rebuild the tracker: state resets"
+        );
+    }
+}

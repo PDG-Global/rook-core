@@ -5731,3 +5731,207 @@ async fn deny_rules_match_the_legacy_api_block() {
     // The refund exception matches case-insensitively too.
     assert_eq!(send(addr, "POST", "/api/v1/Payments/123/Refund").await, 200);
 }
+
+// ---- Config reload (SIGHUP) pins, rook-core#14 ----
+
+/// Spawn a child rookd whose config file the test can rewrite before
+/// sending SIGHUP. Returns the handle and the config path.
+#[cfg(unix)]
+async fn spawn_reload_child(
+    upstream: SocketAddr,
+    site_settings: &str,
+) -> (ChildRook, std::path::PathBuf) {
+    let addr = free_addr().await;
+    let config_dir = tempfile::tempdir().unwrap();
+    let config_path = config_dir.path().join("rookd.toml");
+    std::fs::write(
+        &config_path,
+        rook_config_site(addr, &[upstream], "", site_settings, ""),
+    )
+    .unwrap();
+    let binary = env!("CARGO_BIN_EXE_rookd");
+    let mut command = Command::new(binary);
+    command.arg("--config").arg(&config_path);
+    command
+        .env("RUST_LOG", "info")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (log_tx, logs) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = log_tx.send(line);
+        }
+    });
+    (
+        ChildRook {
+            addr,
+            child,
+            logs,
+            _config_dir: config_dir,
+        },
+        config_path,
+    )
+}
+
+#[cfg(unix)]
+async fn sighup(child: &ChildRook) {
+    let status = Command::new("kill")
+        .arg("-HUP")
+        .arg(child.child.id().to_string())
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not send SIGHUP");
+}
+
+/// A reload picks up a new deny rule without a restart, and the rest of
+/// the site keeps serving.
+#[cfg(unix)]
+#[tokio::test]
+async fn sighup_reload_applies_new_deny_rules_without_restart() {
+    let (upstream, _guard) = spawn_identity_upstream("ok").await;
+    let (mut child, config_path) = spawn_reload_child(upstream, "").await;
+    wait_for_child_log(&mut child, "Rook HTTP is listening").await;
+    let pid = child.child.id();
+
+    let before = send_request(
+        child.addr,
+        "POST /blocked HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(before.status, 200, "no deny rule yet");
+
+    std::fs::write(
+        &config_path,
+        rook_config_site(
+            child.addr,
+            &[upstream],
+            "",
+            r#"deny = [{ methods = ["POST"], paths = ["/blocked"] }]"#,
+            "",
+        ),
+    )
+    .unwrap();
+    sighup(&child).await;
+    wait_for_child_log(&mut child, "configuration reloaded").await;
+
+    let denied = send_request(
+        child.addr,
+        "POST /blocked HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(denied.status, 403, "the reloaded deny rule must bite");
+    let open = send_request(
+        child.addr,
+        "GET /open HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(open.status, 200, "the rest of the site keeps serving");
+    assert_eq!(
+        child.child.id(),
+        pid,
+        "the process never restarted for the reload"
+    );
+    assert!(child.child.try_wait().unwrap().is_none(), "still running");
+}
+
+/// Ben's granularity pin: a deny rule added by reload must apply to the
+/// NEXT REQUEST on an already-open keep-alive connection — the snapshot
+/// is per request, not per connection.
+#[cfg(unix)]
+#[tokio::test]
+async fn sighup_deny_applies_on_the_same_keep_alive_connection() {
+    let (upstream, _guard) = spawn_identity_upstream("ok").await;
+    let (mut child, config_path) = spawn_reload_child(upstream, "").await;
+    wait_for_child_log(&mut child, "Rook HTTP is listening").await;
+
+    let mut stream = TcpStream::connect(child.addr).await.unwrap();
+    stream
+        .write_all(b"GET /blocked HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        .await
+        .unwrap();
+    let first = read_response(&mut stream).await;
+    assert_eq!(first.status, 200, "no deny rule yet");
+
+    std::fs::write(
+        &config_path,
+        rook_config_site(
+            child.addr,
+            &[upstream],
+            "",
+            r#"deny = [{ methods = ["GET"], paths = ["/blocked"] }]"#,
+            "",
+        ),
+    )
+    .unwrap();
+    sighup(&child).await;
+    wait_for_child_log(&mut child, "configuration reloaded").await;
+
+    stream
+        .write_all(b"GET /blocked HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        .await
+        .unwrap();
+    let second = read_response(&mut stream).await;
+    assert_eq!(
+        second.status, 403,
+        "the SAME open connection must see the new deny rule"
+    );
+}
+
+/// A config that does not parse fails the reload; the running config is
+/// untouched and the process keeps serving.
+#[cfg(unix)]
+#[tokio::test]
+async fn sighup_with_invalid_config_keeps_the_running_config() {
+    let (upstream, _guard) = spawn_identity_upstream("ok").await;
+    let (mut child, config_path) = spawn_reload_child(upstream, "").await;
+    wait_for_child_log(&mut child, "Rook HTTP is listening").await;
+
+    std::fs::write(&config_path, "this is not valid TOML [").unwrap();
+    sighup(&child).await;
+    wait_for_child_log(&mut child, "reload failed").await;
+
+    let after = send_request(
+        child.addr,
+        "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(after.status, 200, "the running config never left");
+    assert!(child.child.try_wait().unwrap().is_none(), "still running");
+}
+
+/// A reload touching a refuse-listed field is refused BY NAME and the
+/// old listener keeps serving; nothing half-swaps.
+#[cfg(unix)]
+#[tokio::test]
+async fn sighup_refuses_a_listen_change_by_name() {
+    let (upstream, _guard) = spawn_identity_upstream("ok").await;
+    let (mut child, config_path) = spawn_reload_child(upstream, "").await;
+    wait_for_child_log(&mut child, "Rook HTTP is listening").await;
+
+    // A throwaway listener holds the would-be address for the whole
+    // test: a parallel test cannot bind it, and if the refusal broke
+    // and rookd tried to bind it, the bind would fail loudly in its log.
+    let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let other = held.local_addr().unwrap();
+    std::fs::write(
+        &config_path,
+        rook_config_site(other, &[upstream], "", "", ""),
+    )
+    .unwrap();
+    sighup(&child).await;
+    // The refusal line names the refused field for the operator.
+    wait_for_child_log(&mut child, "reload refused").await;
+
+    let after = send_request(
+        child.addr,
+        "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(after.status, 200, "the original listener keeps serving");
+    assert!(
+        child.child.try_wait().unwrap().is_none(),
+        "a refused reload never stops the process"
+    );
+}
