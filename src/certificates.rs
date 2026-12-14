@@ -376,6 +376,66 @@ impl CertificateStore {
         }))
     }
 
+    /// Client-side TLS config for one upstream's authority (#17):
+    /// webpki's public roots plus ONLY the ca_file roots this upstream
+    /// references — a private CA trusted for upstream A must not mint
+    /// certificates upstream B accepts. Chain + hostname verification
+    /// is rustls's default and is not configurable; there is no
+    /// insecure mode. TLS 1.3 only unless the route opted into 1.2
+    /// (rustls's 1.2 suites are ECDHE+AEAD). ALPN offers http/1.1 only:
+    /// the upstream client speaks no h2 today.
+    pub fn upstream_client_config(
+        tls: &crate::config::UpstreamTlsConfig,
+    ) -> Result<Arc<rustls::ClientConfig>, CertificateError> {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        if let Some(ca_file) = &tls.ca_file {
+            let file = std::fs::File::open(ca_file).map_err(|source| {
+                CertificateError::ReadCertificate {
+                    path: ca_file.clone(),
+                    source,
+                }
+            })?;
+            let mut added = 0_usize;
+            for cert in CertificateDer::pem_reader_iter(std::io::BufReader::new(file)) {
+                let cert = cert.map_err(|error| CertificateError::ReadCertificate {
+                    path: ca_file.clone(),
+                    source: std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+                })?;
+                roots
+                    .add(cert)
+                    .map_err(|error| CertificateError::ReadCertificate {
+                        path: ca_file.clone(),
+                        source: std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+                    })?;
+                added += 1;
+            }
+            if added == 0 {
+                return Err(CertificateError::ReadCertificate {
+                    path: ca_file.clone(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "no certificates in file",
+                    ),
+                });
+            }
+        }
+        let versions: &[&rustls::SupportedProtocolVersion] = if tls.tls12 {
+            &[&rustls::version::TLS13, &rustls::version::TLS12]
+        } else {
+            &[&rustls::version::TLS13]
+        };
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(versions)
+        .map_err(CertificateError::ServerConfig)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(Arc::new(config))
+    }
+
     fn server_config_with(
         self: &Arc<Self>,
         allow_tls12: bool,
