@@ -496,8 +496,9 @@ impl Metrics {
 
         // Upstream health (#15): healthy gauge + mark/probe counters,
         // labelled by the normalized authority.
+        type HealthSnapshot = (bool, u64, u64, u64, u64);
         let health = lock_recover(&inner.health_entries);
-        let mut health_snapshots: Vec<(String, (bool, u64, u64, u64, u64))> = health
+        let mut health_snapshots: Vec<(String, HealthSnapshot)> = health
             .iter()
             .map(|(authority, entry)| (authority.clone(), entry.snapshot()))
             .collect();
@@ -530,9 +531,7 @@ impl Metrics {
                 "rook_upstream_marks_total{{upstream=\"{authority}\",state=\"up\"}} {up}"
             );
         }
-        out.push_str(
-            "# HELP rook_upstream_probes_total Active health probes, by result (#15).\n",
-        );
+        out.push_str("# HELP rook_upstream_probes_total Active health probes, by result (#15).\n");
         out.push_str("# TYPE rook_upstream_probes_total counter\n");
         for (authority, (_, _, _, ok, failed)) in &health_snapshots {
             let authority = escape_label(authority);

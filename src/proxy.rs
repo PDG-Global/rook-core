@@ -2076,7 +2076,7 @@ impl AppState {
                 }
                 return Err(upstream_client_error(error));
             }
-            Err(elapsed) => return Err(elapsed.into()),
+            Err(elapsed) => return Err(elapsed),
         };
         let mut response = map_response(
             response,

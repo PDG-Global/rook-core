@@ -2175,27 +2175,49 @@ upstreams = ["http://127.0.0.1"]
     #[test]
     fn health_check_settings_validate() {
         let base = "[server]\nlisten = '127.0.0.1:0'\nhealth.interval = {interval}\n{extra}[[sites]]\nhosts = ['example.com']\n[[sites.routes]]\nprefix = '/'\nupstreams = ['http://127.0.0.1:8080']\n";
-        // Sub-2s interval refused (probe-storm floor).
-        assert!(Config::parse(&base.replace("{interval}", "1").replace("{extra}", "")).is_err());
+        // Sub-2s interval refused (probe-storm floor) — by its OWN reason.
+        let sub2 = Config::parse(&base.replace("{interval}", "1").replace("{extra}", ""))
+            .unwrap_err()
+            .to_string();
+        assert!(sub2.contains("2 seconds"), "interval floor reason: {sub2}");
+        // interval = 0 must be a clean validation error, not an underflow panic.
+        assert!(Config::parse(&base.replace("{interval}", "0").replace("{extra}", "")).is_err());
         // Timeout must stay below the interval.
         let clash = base
             .replace("{interval}", "5")
             .replace("{extra}", "health.timeout = 5\n");
         assert!(Config::parse(&clash).is_err());
         // Defaults: interval off without the table; timeout 2s at interval 10.
-        let plain = base
-            .replace("[server]\nlisten = '127.0.0.1:0'\nhealth.interval = {interval}\n{extra}", "[server]\nlisten = '127.0.0.1:0'\n");
+        let plain = base.replace(
+            "[server]\nlisten = '127.0.0.1:0'\nhealth.interval = {interval}\n{extra}",
+            "[server]\nlisten = '127.0.0.1:0'\n",
+        );
         let config = Config::parse(&plain).unwrap();
         assert!(config.server.health_probe_interval.is_none());
         let on = Config::parse(&base.replace("{interval}", "10").replace("{extra}", "")).unwrap();
-        assert_eq!(on.server.health_probe_interval, Some(std::time::Duration::from_secs(10)));
-        assert_eq!(on.server.health_probe_timeout, std::time::Duration::from_secs(2));
-        assert_eq!(on.server.upstream_down_cooldown, std::time::Duration::from_secs(5));
+        assert_eq!(
+            on.server.health_probe_interval,
+            Some(std::time::Duration::from_secs(10))
+        );
+        assert_eq!(
+            on.server.health_probe_timeout,
+            std::time::Duration::from_secs(2)
+        );
+        assert_eq!(
+            on.server.upstream_down_cooldown,
+            std::time::Duration::from_secs(5)
+        );
         // cooldown = 0 means passive marking off.
         let off = base
             .replace("{interval}", "10")
             .replace("{extra}", "health.cooldown = 0\n");
-        assert!(Config::parse(&off).unwrap().server.upstream_down_cooldown.is_zero());
+        assert!(
+            Config::parse(&off)
+                .unwrap()
+                .server
+                .upstream_down_cooldown
+                .is_zero()
+        );
     }
 
     #[test]

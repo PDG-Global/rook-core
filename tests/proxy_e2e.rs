@@ -6736,9 +6736,8 @@ async fn spawn_status_upstream(status: u16) -> (SocketAddr, TaskGuard) {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
             let _ = read_head(&mut stream).await;
-            let response = format!(
-                "HTTP/1.1 {status} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nko"
-            );
+            let response =
+                format!("HTTP/1.1 {status} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nko");
             let _ = stream.write_all(response.as_bytes()).await;
         }
     });
@@ -6824,7 +6823,7 @@ async fn server_errors_do_not_mark_an_upstream_down() {
         }
     }
     assert!(
-        five_hundreds > 0 && two_hundreds > 0,
+        five_hundreds >= 3 && two_hundreds >= 3,
         "round robin must keep visiting the 500-ing upstream ({five_hundreds}x500, {two_hundreds}x200)"
     );
 }
@@ -6843,8 +6842,6 @@ async fn active_probing_revives_a_recovered_upstream() {
     assert_eq!(send_request(server.addr, GET).await.status, 503);
     // Revive the upstream on the same address; cooldown (60s) is far
     // beyond the test window, so passive expiry cannot explain recovery.
-    let (_same, _guard) = spawn_identity_upstream("back").await; // different port: use bind
-    drop(_same);
     let listener = TcpListener::bind(addr).await.unwrap();
     let revive = tokio::spawn(async move {
         loop {
@@ -6863,7 +6860,10 @@ async fn active_probing_revives_a_recovered_upstream() {
             assert_eq!(response.body, b"back");
             return;
         }
-        assert!(Instant::now() < deadline, "probe never marked the upstream up");
+        assert!(
+            Instant::now() < deadline,
+            "probe never marked the upstream up"
+        );
         sleep(Duration::from_millis(500)).await;
     }
 }
@@ -6923,9 +6923,13 @@ server_name = "{BACKEND_NAME}"
     );
     let config = Config::parse(&input).unwrap();
     let task = tokio::spawn(async move {
-        server::run(config, std::path::PathBuf::from("rookd.toml"), String::new())
-            .await
-            .unwrap();
+        server::run(
+            config,
+            std::path::PathBuf::from("rookd.toml"),
+            String::new(),
+        )
+        .await
+        .unwrap();
     });
     let _server = TaskGuard(task);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -6948,21 +6952,30 @@ server_name = "{BACKEND_NAME}"
         if text.contains("rook_upstream_healthy") {
             break text;
         }
-        assert!(Instant::now() < deadline, "scrape never carried health metrics");
+        assert!(
+            Instant::now() < deadline,
+            "scrape never carried health metrics"
+        );
         sleep(Duration::from_millis(300)).await;
     };
     let good_key = format!("https://{good}");
     let bad_key = format!("https://{bad}");
     assert!(
-        text.contains(&format!("rook_upstream_healthy{{upstream=\"{good_key}\"}} 1")),
+        text.contains(&format!(
+            "rook_upstream_healthy{{upstream=\"{good_key}\"}} 1"
+        )),
         "good upstream must probe UP: {text}"
     );
     assert!(
-        text.contains(&format!("rook_upstream_healthy{{upstream=\"{bad_key}\"}} 0")),
+        text.contains(&format!(
+            "rook_upstream_healthy{{upstream=\"{bad_key}\"}} 0"
+        )),
         "wrong-name upstream must probe DOWN: {text}"
     );
     assert!(
-        text.contains(&format!("rook_upstream_probes_total{{upstream=\"{bad_key}\",result=\"failed\"}}")),
+        text.contains(&format!(
+            "rook_upstream_probes_total{{upstream=\"{bad_key}\",result=\"failed\"}}"
+        )),
         "the bad upstream must record failed probes: {text}"
     );
 }
@@ -7048,4 +7061,110 @@ upstreams = ["http://{dead}", "http://{live}"]
             "a reload must not resurrect a marked-down upstream"
         );
     }
+}
+
+// F4: the probe reads the LIVE view's TLS policy (Ben #4). An https
+// upstream probes UP under ca_file A; a reload swaps the route to ca_file B
+// while the upstream still presents its CA-A cert, so the NEXT probes must
+// mark it DOWN. Observed at the metrics endpoint — a probe that captured the
+// boot policy (mutant ME) would keep it UP.
+#[cfg(unix)]
+#[tokio::test]
+async fn sighup_probe_follows_live_ca_policy() {
+    let ca_a = TestCa::new();
+    let ca_b = TestCa::new();
+    let cert_a = ca_a.issue(BACKEND_NAME, false);
+    let (upstream, _guard) = spawn_tls_upstream(&cert_a, false, None).await;
+    let listen = free_addr().await;
+    let metrics_addr = free_addr().await;
+    let config_dir = tempfile::tempdir().unwrap();
+    let config_path = config_dir.path().join("rookd.toml");
+    let write = |ca: &TestCa| {
+        format!(
+            r#"
+[server]
+listen = "{listen}"
+header_read_timeout = 1
+request_timeout = 2
+upstream_connect_timeout = 1
+idle_timeout = 1
+websocket_idle_timeout = 2
+websocket_max_lifetime = 5
+shutdown_drain = 1
+
+[server.health]
+interval = 2
+timeout = 1
+
+[metrics]
+enabled = true
+listen = "{metrics_addr}"
+
+[[sites]]
+hosts = ["example.com"]
+
+[[sites.routes]]
+prefix = "/"
+upstreams = ["https://{upstream}"]
+[sites.routes.upstream_tls]
+ca_file = "{ca}"
+server_name = "{BACKEND_NAME}"
+"#,
+            ca = ca.cert_pem.display(),
+        )
+    };
+    std::fs::write(&config_path, write(&ca_a)).unwrap();
+    let binary = env!("CARGO_BIN_EXE_rookd");
+    let mut command = Command::new(binary);
+    command.arg("--config").arg(&config_path);
+    command
+        .env("RUST_LOG", "info")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child_proc = command.spawn().unwrap();
+    let stdout = child_proc.stdout.take().unwrap();
+    let (log_tx, logs) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = log_tx.send(line);
+        }
+    });
+    let mut child = ChildRook {
+        addr: listen,
+        child: child_proc,
+        logs,
+        _config_dir: config_dir,
+    };
+    wait_for_child_log(&mut child, "Rook HTTP is listening").await;
+    const SCRAPE: &str = "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let key = format!("https://{upstream}");
+    let scrape_healthy = |addr: SocketAddr| async move {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let body = send_request(addr, SCRAPE).await;
+            let text = String::from_utf8_lossy(&body.body).to_string();
+            if text.contains("rook_upstream_healthy") {
+                return text;
+            }
+            assert!(Instant::now() < deadline, "no health metrics");
+            sleep(Duration::from_millis(300)).await;
+        }
+    };
+    // Under ca_file A the CA-A cert verifies: probe UP.
+    sleep(Duration::from_secs(5)).await;
+    let before = scrape_healthy(metrics_addr).await;
+    assert!(
+        before.contains(&format!("rook_upstream_healthy{{upstream=\"{key}\"}} 1")),
+        "probe must be UP under ca_file A: {before}"
+    );
+    // Reload to ca_file B; the upstream still presents its CA-A cert.
+    std::fs::write(&config_path, write(&ca_b)).unwrap();
+    sighup(&child).await;
+    wait_for_child_log(&mut child, "configuration reloaded").await;
+    sleep(Duration::from_secs(5)).await;
+    let after = scrape_healthy(metrics_addr).await;
+    assert!(
+        after.contains(&format!("rook_upstream_healthy{{upstream=\"{key}\"}} 0")),
+        "probe must follow the live ca_file B and mark the CA-A cert DOWN: {after}"
+    );
 }

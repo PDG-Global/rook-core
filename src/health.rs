@@ -191,17 +191,29 @@ async fn probe_once(
     policy: Option<&crate::proxy::UpstreamTlsPolicy>,
     timeout: Duration,
 ) -> bool {
+    // Fail closed: an https upstream whose policy is missing must not
+    // degrade to a TCP-only check (unreachable through the config view,
+    // which always has both — but a probe that "just dials" is exactly
+    // the regression this module exists to prevent).
+    if uri.scheme_str() == Some("https") && policy.is_none() {
+        return false;
+    }
     let Some(host) = uri.host().map(str::to_owned) else {
         return false;
     };
-    let Some(port) = uri
-        .port_u16()
-        .or_else(|| Some(if uri.scheme_str() == Some("https") { 443 } else { 80 }))
-    else {
+    let Some(port) = uri.port_u16().or_else(|| {
+        Some(if uri.scheme_str() == Some("https") {
+            443
+        } else {
+            80
+        })
+    }) else {
         return false;
     };
     let dial = async {
-        let stream = tokio::net::TcpStream::connect((host.as_str(), port)).await.ok()?;
+        let stream = tokio::net::TcpStream::connect((host.as_str(), port))
+            .await
+            .ok()?;
         match policy {
             Some(policy) => {
                 // Same name rule as the connector (#17): server_name
