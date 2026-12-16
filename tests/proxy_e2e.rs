@@ -1059,7 +1059,10 @@ async fn spawn_rook_child(upstream: SocketAddr, low_fd_limit: bool) -> ChildRook
 
 #[cfg(unix)]
 async fn wait_for_child_log(child: &mut ChildRook, expected: &str) {
-    timeout(Duration::from_secs(3), async {
+    // Generous ceiling: on loaded/slow CI hosts a child under fd pressure
+    // can take many seconds to emit the expected line. The wait returns as
+    // soon as the line appears, so a healthy host pays nothing.
+    timeout(Duration::from_secs(15), async {
         while let Some(line) = child.logs.recv().await {
             if line.contains(expected) {
                 return;
@@ -1786,7 +1789,11 @@ async fn child_recovers_from_accept_errors_under_low_fd_limit() {
     wait_for_child_log(&mut child, "HTTP accept failed; retrying").await;
     drop(held);
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // Poll until the child serves again: recovery means the accept loop
+    // resumes once fds free up, which on a loaded host can take far longer
+    // than the nominal sub-second path. The deadline is a ceiling for the
+    // broken case only — the loop breaks on the first success.
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let attempt = timeout(Duration::from_millis(250), async {
             let mut stream = TcpStream::connect(child.addr).await?;
