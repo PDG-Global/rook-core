@@ -26,7 +26,7 @@ This software is dual-licensed:
 
 2. **Commercial License**
    - For proprietary and commercial use
-   - Contact license@pdg-global.com for terms and pricing
+   - For a commercial license, contact license@pdg-global.com
 
 ### Third-Party Components
 
