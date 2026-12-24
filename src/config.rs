@@ -173,6 +173,40 @@ pub struct AcmeConfig {
     pub state_dir: PathBuf,
     pub trusted_root: PathBuf,
     pub renew_before_days: u32,
+    pub challenge: AcmeChallenge,
+    pub dns: Option<AcmeDnsConfig>,
+}
+
+/// The ACME challenge a site proves control with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcmeChallenge {
+    Http01,
+    Dns01,
+}
+
+/// DNS-01 provider settings. The API token is resolved from the named
+/// environment variable at load — the value never appears in the
+/// configuration file.
+///
+/// `ca_file`, when set, REPLACES the compiled-in Mozilla roots for the
+/// provider client. Rotating the token means restarting the daemon
+/// (the value is read once, at load).
+#[derive(Clone, PartialEq, Eq)]
+pub struct AcmeDnsConfig {
+    pub api_token: String,
+    pub base_url: String,
+    pub ca_file: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for AcmeDnsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The token is a secret; nothing printed may contain it.
+        f.debug_struct("AcmeDnsConfig")
+            .field("api_token", &"<redacted>")
+            .field("base_url", &self.base_url)
+            .field("ca_file", &self.ca_file)
+            .finish()
+    }
 }
 
 /// Virtual host and its ordered routes.
@@ -443,8 +477,17 @@ impl Config {
 
     /// Parse and validate TOML configuration. Durations are integer seconds.
     pub fn parse(input: &str) -> Result<Config, ConfigError> {
+        Self::parse_with_env(input, &|name| std::env::var(name).ok())
+    }
+
+    /// Parsing with the environment lookup injected, so tests exercise
+    /// the token-resolution rules without touching process state.
+    fn parse_with_env(
+        input: &str,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Config, ConfigError> {
         let raw = toml::from_str::<RawConfig>(input)?;
-        raw.try_into()
+        build_config(raw, env)
     }
 }
 
@@ -633,6 +676,28 @@ struct RawAcmeConfig {
     state_dir: String,
     trusted_root: String,
     renew_before_days: u32,
+    challenge: Option<String>,
+    dns: Option<RawAcmeDns>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawAcmeDns {
+    provider: String,
+    api_token_env: String,
+    base_url: Option<String>,
+    ca_file: Option<String>,
+}
+
+impl Default for RawAcmeDns {
+    fn default() -> Self {
+        Self {
+            provider: String::new(),
+            api_token_env: String::new(),
+            base_url: None,
+            ca_file: None,
+        }
+    }
 }
 
 impl Default for RawAcmeConfig {
@@ -643,6 +708,8 @@ impl Default for RawAcmeConfig {
             state_dir: "./rookd-acme".to_owned(),
             trusted_root: String::new(),
             renew_before_days: 30,
+            challenge: None,
+            dns: None,
         }
     }
 }
@@ -721,28 +788,35 @@ impl TryFrom<RawConfig> for Config {
     type Error = ConfigError;
 
     fn try_from(raw: RawConfig) -> Result<Self, Self::Error> {
-        let server = parse_server(raw.server)?;
-        let metrics = parse_metrics(raw.metrics)?;
-        if raw.sites.is_empty() {
-            return Err(validation("sites", "at least one site is required"));
-        }
-
-        let mut sites = Vec::with_capacity(raw.sites.len());
-        let mut hosts_seen = HashMap::new();
-        for (site_index, raw_site) in raw.sites.into_iter().enumerate() {
-            let site = parse_site(site_index, raw_site, &server, &mut hosts_seen)?;
-            sites.push(site);
-        }
-        reject_metrics_upstream(&metrics, &sites)?;
-        check_upstream_tls_conflicts(&sites)?;
-
-        Ok(Self {
-            server,
-            sites,
-            metrics,
-            access_log: raw.access_log.try_into()?,
-        })
+        build_config(raw, &|name| std::env::var(name).ok())
     }
+}
+
+fn build_config(
+    raw: RawConfig,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Config, ConfigError> {
+    let server = parse_server(raw.server)?;
+    let metrics = parse_metrics(raw.metrics)?;
+    if raw.sites.is_empty() {
+        return Err(validation("sites", "at least one site is required"));
+    }
+
+    let mut sites = Vec::with_capacity(raw.sites.len());
+    let mut hosts_seen = HashMap::new();
+    for (site_index, raw_site) in raw.sites.into_iter().enumerate() {
+        let site = parse_site(site_index, raw_site, &server, &mut hosts_seen, env)?;
+        sites.push(site);
+    }
+    reject_metrics_upstream(&metrics, &sites)?;
+    check_upstream_tls_conflicts(&sites)?;
+
+    Ok(Config {
+        server,
+        sites,
+        metrics,
+        access_log: raw.access_log.try_into()?,
+    })
 }
 
 fn parse_metrics(raw: RawMetricsConfig) -> Result<MetricsConfig, ConfigError> {
@@ -1067,6 +1141,7 @@ fn parse_site(
     raw: RawSiteConfig,
     server: &ServerConfig,
     hosts_seen: &mut HashMap<String, (usize, usize)>,
+    env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<SiteConfig, ConfigError> {
     if raw.hosts.is_empty() {
         return Err(validation(
@@ -1134,7 +1209,7 @@ fn parse_site(
     )?;
     let acme = raw
         .acme
-        .map(|config| parse_acme(site_index, config))
+        .map(|config| parse_acme(site_index, config, env))
         .transpose()?;
     match (tls_cert.is_some(), tls_key.is_some()) {
         (true, false) => {
@@ -1192,11 +1267,33 @@ fn parse_site(
         ));
     }
 
+    // A wildcard host is served from a supplied wildcard certificate,
+    // or issued via dns-01. HTTP-01 can never validate a wildcard.
+    let http01_acme = acme
+        .as_ref()
+        .is_some_and(|acme| acme.challenge == AcmeChallenge::Http01);
     let mut hosts = Vec::with_capacity(raw.hosts.len());
     for (host_index, host) in raw.hosts.iter().enumerate() {
         let field = format!("sites[{site_index}].hosts[{host_index}]");
-        let normalized =
-            normalize_host(host).map_err(|message| validation(field.clone(), message))?;
+        let normalized = if let Some(rest) = host.strip_prefix("*.") {
+            if http01_acme {
+                return Err(validation(
+                    field,
+                    "wildcard hosts cannot use HTTP-01 ACME (the challenge cannot validate a wildcard); use challenge = \"dns-01\" or a supplied certificate",
+                ));
+            }
+            let rest =
+                normalize_host(rest).map_err(|message| validation(field.clone(), message))?;
+            if !rest.contains('.') {
+                return Err(validation(
+                    field,
+                    "wildcard must cover at least two labels (\"*.example.com\", not \"*.com\")",
+                ));
+            }
+            format!("*.{rest}")
+        } else {
+            normalize_host(host).map_err(|message| validation(field.clone(), message))?
+        };
         if let Some(&(other_site, other_host)) = hosts_seen.get(&normalized) {
             return Err(validation(
                 field,
@@ -1204,6 +1301,32 @@ fn parse_site(
                     "duplicate host {normalized:?}; already used by sites[{other_site}].hosts[{other_host}]"
                 ),
             ));
+        }
+        // A wildcard must not cover another site's concrete host, nor
+        // the reverse — routing would be ambiguous.
+        for (seen, &(other_site, _)) in hosts_seen.iter() {
+            let conflict = match (normalized.strip_prefix("*."), seen.strip_prefix("*.")) {
+                (Some(new_suffix), None) => {
+                    seen.strip_suffix(new_suffix)
+                        .is_some_and(|head| head.ends_with('.') || head.is_empty())
+                        && seen.len() > new_suffix.len()
+                }
+                (None, Some(seen_suffix)) => {
+                    normalized
+                        .strip_suffix(seen_suffix)
+                        .is_some_and(|head| head.ends_with('.') || head.is_empty())
+                        && normalized.len() > seen_suffix.len()
+                }
+                _ => false,
+            };
+            if conflict {
+                return Err(validation(
+                    field,
+                    format!(
+                        "host {normalized:?} overlaps {seen:?} (sites[{other_site}]); wildcard and covered names cannot both be configured"
+                    ),
+                ));
+            }
         }
         hosts_seen.insert(normalized.clone(), (site_index, host_index));
         hosts.push(normalized);
@@ -1382,7 +1505,11 @@ fn parse_site(
     })
 }
 
-fn parse_acme(site_index: usize, raw: RawAcmeConfig) -> Result<AcmeConfig, ConfigError> {
+fn parse_acme(
+    site_index: usize,
+    raw: RawAcmeConfig,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<AcmeConfig, ConfigError> {
     let base = format!("sites[{site_index}].acme");
     if raw.contact.is_empty() {
         return Err(validation(
@@ -1441,13 +1568,133 @@ fn parse_acme(site_index: usize, raw: RawAcmeConfig) -> Result<AcmeConfig, Confi
         ));
     }
 
+    let challenge = match raw.challenge.as_deref() {
+        None | Some("http-01") => AcmeChallenge::Http01,
+        Some("dns-01") => AcmeChallenge::Dns01,
+        Some(other) => {
+            return Err(validation(
+                format!("{base}.challenge"),
+                format!("unknown challenge {other:?}; expected \"http-01\" or \"dns-01\""),
+            ));
+        }
+    };
+    let dns = match (challenge, raw.dns) {
+        (AcmeChallenge::Dns01, Some(raw_dns)) => {
+            if raw_dns.provider != "cloudflare" {
+                return Err(validation(
+                    format!("{base}.dns.provider"),
+                    format!(
+                        "unknown provider {:?}; the only supported provider is \"cloudflare\"",
+                        raw_dns.provider
+                    ),
+                ));
+            }
+            if raw_dns.api_token_env.is_empty() {
+                return Err(validation(
+                    format!("{base}.dns.api_token_env"),
+                    "is required and must name an environment variable holding the API token",
+                ));
+            }
+            let api_token = env(&raw_dns.api_token_env).ok_or_else(|| {
+                validation(
+                    format!("{base}.dns.api_token_env"),
+                    format!("environment variable {} is not set", raw_dns.api_token_env),
+                )
+            })?;
+            if api_token.is_empty() {
+                return Err(validation(
+                    format!("{base}.dns.api_token_env"),
+                    format!("environment variable {} is empty", raw_dns.api_token_env),
+                ));
+            }
+            let base_url = raw_dns
+                .base_url
+                .unwrap_or_else(|| "https://api.cloudflare.com/client/v4".to_owned());
+            let parsed = base_url.parse::<Uri>().map_err(|error| {
+                validation(
+                    format!("{base}.dns.base_url"),
+                    format!("invalid URL: {error}"),
+                )
+            })?;
+            validate_absolute_http_uri(&parsed)
+                .map_err(|message| validation(format!("{base}.dns.base_url"), message))?;
+            // Plain HTTP only to loopback (mocks/tests) — a remote API
+            // carrying a bearer token must be TLS.
+            if parsed.scheme_str() == Some("http") && !is_loopback_uri(&parsed) {
+                return Err(validation(
+                    format!("{base}.dns.base_url"),
+                    "plain HTTP is only allowed to loopback addresses",
+                ));
+            }
+            let ca_file = raw_dns
+                .ca_file
+                .as_deref()
+                .map(|path| {
+                    if path.is_empty() {
+                        Err(validation(
+                            format!("{base}.dns.ca_file"),
+                            "path must not be empty",
+                        ))
+                    } else {
+                        Ok(PathBuf::from(path))
+                    }
+                })
+                .transpose()?;
+            Some(AcmeDnsConfig {
+                api_token,
+                base_url,
+                ca_file,
+            })
+        }
+        (AcmeChallenge::Dns01, None) => {
+            return Err(validation(
+                format!("{base}.dns"),
+                "is required when challenge = \"dns-01\"",
+            ));
+        }
+        (AcmeChallenge::Http01, Some(_)) => {
+            return Err(validation(
+                format!("{base}.dns"),
+                "is only valid with challenge = \"dns-01\"",
+            ));
+        }
+        (AcmeChallenge::Http01, None) => None,
+    };
+
     Ok(AcmeConfig {
         contact: raw.contact,
         directory_url: raw.directory_url,
         state_dir: PathBuf::from(raw.state_dir),
         trusted_root: PathBuf::from(raw.trusted_root),
         renew_before_days: raw.renew_before_days,
+        challenge,
+        dns,
     })
+}
+
+/// The wildcard map key that covers `host`, if any: "*.example.com"
+/// for "www.example.com" — exactly one label, never the bare domain
+/// and never deeper nesting.
+pub(crate) fn wildcard_key(host: &str) -> Option<String> {
+    let (_, rest) = host.split_once('.')?;
+    if rest.is_empty() || !rest.contains('.') {
+        return None;
+    }
+    Some(format!("*.{rest}"))
+}
+
+/// True when the URI's host is a loopback address or "localhost".
+fn is_loopback_uri(uri: &Uri) -> bool {
+    match uri.host() {
+        Some("localhost") => true,
+        Some(host) => host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false),
+        None => false,
+    }
 }
 
 fn parse_tls_path(path: Option<&str>, field: &str) -> Result<Option<PathBuf>, ConfigError> {
@@ -2143,6 +2390,122 @@ upstreams = ["http://127.0.0.1"]
     }
 
     #[test]
+    fn dns01_requires_dns_block_and_valid_provider() {
+        let base = "[server]\nhttps_listen = '127.0.0.1:8443'\n[[sites]]\nhosts = ['example.com']\n[[sites.routes]]\nprefix = '/'\nupstreams = ['http://127.0.0.1:8080']\n[sites.acme]\ncontact = 'mailto:ops@example.com'\ntrusted_root = '/tmp/x.pem'\n";
+        // dns-01 without [sites.acme.dns] refuses.
+        let without = format!("{base}challenge = 'dns-01'\n");
+        let error = Config::parse(&without).unwrap_err().to_string();
+        assert!(error.contains("dns"), "{error}");
+        // http-01 with a dns block refuses.
+        let env = |name: &str| (name == "ROOK_TEST_CF_TOKEN").then(|| "token".to_owned());
+        let with_dns = format!(
+            "{base}[sites.acme.dns]\nprovider = 'cloudflare'\napi_token_env = 'ROOK_TEST_CF_TOKEN'\n"
+        );
+        let error = Config::parse(&with_dns).unwrap_err().to_string();
+        assert!(error.contains("dns-01"), "{error}");
+        // Unknown provider refuses.
+        let bad_provider = format!(
+            "{base}challenge = 'dns-01'\n[sites.acme.dns]\nprovider = 'route53'\napi_token_env = 'ROOK_TEST_CF_TOKEN'\n"
+        );
+        let error = Config::parse(&bad_provider).unwrap_err().to_string();
+        assert!(error.contains("provider"), "{error}");
+        // Missing env var refuses — the token never lives in the file.
+        let missing_env = format!(
+            "{base}challenge = 'dns-01'\n[sites.acme.dns]\nprovider = 'cloudflare'\napi_token_env = 'ROOK_TEST_NO_SUCH_VAR'\n"
+        );
+        let error = Config::parse(&missing_env).unwrap_err().to_string();
+        assert!(error.contains("ROOK_TEST_NO_SUCH_VAR"), "{error}");
+        let happy = format!(
+            "{base}challenge = 'dns-01'\n[sites.acme.dns]\nprovider = 'cloudflare'\napi_token_env = 'ROOK_TEST_CF_TOKEN'\n"
+        );
+        assert!(Config::parse_with_env(&happy, &env).is_ok());
+    }
+
+    #[test]
+    fn dns01_base_url_rules() {
+        let env = |name: &str| (name == "ROOK_TEST_CF_TOKEN").then(|| "token".to_owned());
+        let base = "[server]\nhttps_listen = '127.0.0.1:8443'\n[[sites]]\nhosts = ['example.com']\n[[sites.routes]]\nprefix = '/'\nupstreams = ['http://127.0.0.1:8080']\n[sites.acme]\ncontact = 'mailto:ops@example.com'\ntrusted_root = '/tmp/x.pem'\nchallenge = 'dns-01'\n[sites.acme.dns]\nprovider = 'cloudflare'\napi_token_env = 'ROOK_TEST_CF_TOKEN'\n";
+        // Default is the Cloudflare API.
+        let config = Config::parse_with_env(base, &env).unwrap();
+        let dns = config.sites[0].acme.as_ref().unwrap().dns.as_ref().unwrap();
+        assert_eq!(dns.base_url, "https://api.cloudflare.com/client/v4");
+        // Plain HTTP to a remote host refuses: a bearer token must not
+        // leave the box in cleartext.
+        let remote = format!("{base}base_url = 'http://198.51.100.7/v4'\n");
+        let error = Config::parse_with_env(&remote, &env)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("loopback"), "{error}");
+        // Loopback HTTP is allowed (mocks/tests).
+        let local = format!("{base}base_url = 'http://127.0.0.1:8080/v4'\n");
+        assert!(Config::parse_with_env(&local, &env).is_ok());
+    }
+
+    #[test]
+    fn wildcard_hosts_require_dns01_and_must_not_overlap() {
+        let env = |name: &str| (name == "ROOK_TEST_CF_TOKEN").then(|| "token".to_owned());
+        let dns01 = "[sites.acme]\ncontact = 'mailto:ops@example.com'\ntrusted_root = '/tmp/x.pem'\nchallenge = 'dns-01'\n[sites.acme.dns]\nprovider = 'cloudflare'\napi_token_env = 'ROOK_TEST_CF_TOKEN'\n";
+        let site = |hosts: &str, acme: &str| {
+            // Sites without acme need a supplied cert under https_listen.
+            let tls = if acme.is_empty() {
+                "tls_cert = '/tmp/x.crt'\ntls_key = '/tmp/x.key'\n"
+            } else {
+                ""
+            };
+            format!(
+                "[[sites]]\nhosts = [{hosts}]\n{acme}\n{tls}\n[[sites.routes]]\nprefix = '/'\nupstreams = ['http://127.0.0.1:8080']\n"
+            )
+        };
+        let config_of =
+            |sites: String| format!("[server]\nhttps_listen = '127.0.0.1:8443'\n{sites}");
+        // Wildcard with a supplied certificate is fine (no ACME needed).
+        assert!(Config::parse(&config_of(site("'*.example.com'", ""))).is_ok());
+        // Wildcard with HTTP-01 ACME refuses — the challenge can't validate it.
+        let http01 =
+            "[sites.acme]\ncontact = 'mailto:ops@example.com'\ntrusted_root = '/tmp/x.pem'\n";
+        let error = Config::parse(&config_of(site("'*.example.com'", http01)))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("HTTP-01"), "{error}");
+        // Wildcard with dns-01 parses, normalized and lowercased.
+        let config =
+            Config::parse_with_env(&config_of(site("'*.Example.com'", dns01)), &env).unwrap();
+        assert_eq!(config.sites[0].hosts, ["*.example.com"]);
+        // A second site's concrete host covered by the first's wildcard refuses.
+        let two = config_of(format!(
+            "{}\n{}",
+            site("'*.example.com'", dns01),
+            site("'www.example.com'", "")
+        ));
+        let error = Config::parse_with_env(&two, &env).unwrap_err().to_string();
+        assert!(error.contains("overlaps"), "{error}");
+        // A deeper name covered by the wildcard refuses too.
+        let deep = config_of(format!(
+            "{}\n{}",
+            site("'*.example.com'", dns01),
+            site("'a.b.example.com'", "")
+        ));
+        assert!(Config::parse_with_env(&deep, &env).is_err());
+        // The wildcard does NOT cover the bare domain.
+        let bare = config_of(format!(
+            "{}\n{}",
+            site("'*.example.com'", dns01),
+            site("'example.com'", "")
+        ));
+        assert!(
+            Config::parse_with_env(&bare, &env).is_ok(),
+            "bare domain must not conflict"
+        );
+        // Two identical wildcards are plain duplicates.
+        let dup = config_of(format!(
+            "{}\n{}",
+            site("'*.example.com'", dns01),
+            site("'*.example.com'", dns01)
+        ));
+        assert!(Config::parse_with_env(&dup, &env).is_err());
+    }
+
+    #[test]
     fn websocket_route_accepts_https_upstreams() {
         // wss: TLS-wrapped WebSocket tunnels to https upstreams are
         // supported and ride the same verification policy as #17.
@@ -2151,7 +2514,10 @@ upstreams = ["http://127.0.0.1"]
         // Mixed http/https upstream lists are fine too — TLS applies
         // per upstream, by scheme.
         let mixed = "[[sites]]\nhosts = ['example.com']\n[[sites.routes]]\nprefix = '/'\nwebsocket = true\nupstreams = ['http://127.0.0.1:8080', 'https://127.0.0.1:8443']\n";
-        assert!(Config::parse(mixed).is_ok(), "mixed ws upstreams must parse");
+        assert!(
+            Config::parse(mixed).is_ok(),
+            "mixed ws upstreams must parse"
+        );
     }
 
     #[test]

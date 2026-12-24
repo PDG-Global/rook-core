@@ -607,7 +607,10 @@ impl ResolvesServerCert for CertificateStore {
             Ok(certificates) => certificates,
             Err(poisoned) => poisoned.into_inner(),
         };
-        certificates.get(&host).cloned()
+        certificates
+            .get(&host)
+            .or_else(|| crate::config::wildcard_key(&host).and_then(|key| certificates.get(&key)))
+            .cloned()
     }
 }
 
@@ -1068,6 +1071,8 @@ D0gQNmyHayjWoyvGpiGtQMHrGw==\n\
                 state_dir: directory.path().to_path_buf(),
                 trusted_root: PathBuf::new(),
                 renew_before_days: 30,
+                challenge: crate::config::AcmeChallenge::Http01,
+                dns: None,
             }),
             hosts: vec!["example.com".to_owned()],
             root: None,

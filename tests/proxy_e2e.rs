@@ -536,13 +536,32 @@ async fn spawn_https_rook_site(
     server_settings: &str,
     site_settings: &str,
 ) -> HttpsRook {
+    spawn_https_rook_hosts(
+        upstream,
+        certificate,
+        server_settings,
+        site_settings,
+        "example.com",
+    )
+    .await
+}
+
+/// spawn_https_rook_site with a caller-chosen hosts list (single
+/// entry), for wildcard-site tests.
+async fn spawn_https_rook_hosts(
+    upstream: SocketAddr,
+    certificate: &TestCertificate,
+    server_settings: &str,
+    site_settings: &str,
+    hosts: &str,
+) -> HttpsRook {
     let http_addr = free_addr().await;
     let https_addr = free_addr().await;
     let settings = format!("https_listen = \"{https_addr}\"\n{server_settings}");
     let input = rook_config_site(http_addr, &[upstream], &settings, "", "").replace(
         "hosts = [\"example.com\"]",
         &format!(
-            "hosts = [\"example.com\"]\ntls_cert = \"{}\"\ntls_key = \"{}\"\n{site_settings}",
+            "hosts = [\"{hosts}\"]\ntls_cert = \"{}\"\ntls_key = \"{}\"\n{site_settings}",
             certificate.cert_path.display(),
             certificate.key_path.display()
         ),
@@ -1262,6 +1281,30 @@ async fn rejects_unknown_repeated_and_mismatched_hosts_without_upstream_details(
         let response = send_request(rook.addr, request).await;
         assert_error_response(&response, status, upstream);
     }
+}
+
+#[tokio::test]
+async fn rejects_empty_labels_and_star_hosts() {
+    let (upstream, _upstream_task) = spawn_identity_upstream("hidden").await;
+    let rook = spawn_rook(&[upstream], "", "").await;
+    // Names that must never reach routing — with a wildcard site they
+    // would resolve to the wildcard entry.
+    for host in [".example.com", "example..com", "*"] {
+        let response = send_request(
+            rook.addr,
+            &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        )
+        .await;
+        assert_error_response(&response, 400, upstream);
+    }
+    // The FQDN trailing dot is the one punctuation form that stays
+    // legal — it names the same host.
+    let response = send_request(
+        rook.addr,
+        "GET / HTTP/1.1\r\nHost: example.com.\r\n\r\n",
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.raw_head);
 }
 
 #[tokio::test]
@@ -6464,6 +6507,66 @@ async fn websocket_tls_upstream_hung_handshake_times_out() {
         started.elapsed() < IO_TIMEOUT,
         "hung TLS handshake held the tunnel {:?}",
         started.elapsed()
+    );
+}
+
+/// A wildcard site serves its wildcard certificate to a one-label
+/// subdomain over SNI and routes it; the bare domain and deeper names
+/// match nothing.
+#[tokio::test]
+async fn wildcard_site_serves_cert_and_routes_one_label() {
+    let certificate = TestCertificate::generate("*.example.com");
+    let (upstream, _request_rx, _upstream_task) = spawn_capture_upstream(
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_owned(),
+    )
+    .await;
+    let rook = spawn_https_rook_hosts(upstream, &certificate, "", "", "*.example.com").await;
+
+    // One label down: TLS resolves the wildcard cert (the trust store
+    // holds only it, and the SAN must cover the SNI name), and the
+    // request routes to the upstream.
+    let config = tls_client_config(&[&certificate], TLS13_VERSIONS, &[b"http/1.1"]);
+    let mut stream = connect_tls(rook.https_addr, "www.example.com", config)
+        .await
+        .expect("wildcard cert must serve a one-label subdomain");
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: www.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let response = read_response(&mut stream).await;
+    assert_eq!(response.status, 200, "{}", response.raw_head);
+    assert_eq!(response.body, b"ok");
+
+    // The bare domain is NOT covered by a wildcard.
+    let config = tls_client_config(&[&certificate], TLS13_VERSIONS, &[b"http/1.1"]);
+    assert!(
+        connect_tls(rook.https_addr, "example.com", config)
+            .await
+            .is_err()
+    );
+    // Nor a deeper name.
+    let config = tls_client_config(&[&certificate], TLS13_VERSIONS, &[b"http/1.1"]);
+    assert!(
+        connect_tls(rook.https_addr, "a.b.example.com", config)
+            .await
+            .is_err()
+    );
+    // A covered SNI with a bare-domain Host is refused too: the Host
+    // routing lookup gets no wildcard match either (and would 421 on
+    // the SNI/Host mismatch before that).
+    let config = tls_client_config(&[&certificate], TLS13_VERSIONS, &[b"http/1.1"]);
+    let mut stream = connect_tls(rook.https_addr, "www.example.com", config)
+        .await
+        .unwrap();
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let response = read_response(&mut stream).await;
+    assert!(
+        response.status == 404 || response.status == 421,
+        "{}",
+        response.raw_head
     );
 }
 

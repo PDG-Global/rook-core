@@ -1692,7 +1692,13 @@ impl AppState {
         {
             return Err(ProxyError::MisdirectedRequest);
         }
-        let site = view.sites.get(&host.name).ok_or(ProxyError::UnknownHost)?;
+        let site = view
+            .sites
+            .get(&host.name)
+            .or_else(|| {
+                crate::config::wildcard_key(&host.name).and_then(|key| view.sites.get(&key))
+            })
+            .ok_or(ProxyError::UnknownHost)?;
 
         if let Some(tracker) = &site.strikes
             && tracker.is_banned(client_ip)
@@ -2765,7 +2771,14 @@ fn normalize_authority(value: &str) -> Result<String, ProxyError> {
         }
     };
     let host = host.strip_suffix('.').unwrap_or(host);
-    if host.is_empty() || !host.is_ascii() {
+    // Empty labels (".example.com", "example..com") and "*" must not
+    // become routable names — with wildcard sites they would resolve
+    // to the wildcard entry.
+    if host.is_empty()
+        || !host.is_ascii()
+        || host.contains('*')
+        || host.split('.').any(|label| label.is_empty())
+    {
         return Err(ProxyError::BadRequest);
     }
     Ok(host.to_ascii_lowercase())
