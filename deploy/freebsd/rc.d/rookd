@@ -23,8 +23,8 @@
 #   IS rookd, the child pidfile is rookd's own pid, and stop is a clean
 #   TERM to rookd. (A logger pipeline made the child /bin/sh, and a TERM
 #   to the supervisor orphaned rookd — also verified on the box.)
-# - No reload command: rookd reloads replaced certificates on its own
-#   2s poll.
+# - No rc reload alias: SIGHUP reloads the configuration directly, and
+#   rookd also polls replaced certificates every 2s.
 
 . /etc/rc.subr
 
@@ -47,6 +47,7 @@ supervisor_pidfile=/var/run/rookd/${name}.supervisor.pid
 rookd_bin=/usr/local/sbin/rookd
 procname=${rookd_bin}
 start_precmd=rookd_precmd
+stop_postcmd=rookd_stop_postcmd
 
 command=/usr/sbin/daemon
 command_args="-f -H -p ${pidfile} -P ${supervisor_pidfile} -u ${rookd_runas} -o ${rookd_log} ${rookd_bin} --config ${rookd_config}"
@@ -58,6 +59,32 @@ rookd_precmd()
     ${rookd_bin} --config "${rookd_config}" --check || \
         err 1 "rookd: configuration ${rookd_config} failed validation"
     install -d -o root -g wheel -m 0755 /var/run/rookd
+}
+
+rookd_pidfile_live()
+{
+    [ -r "$1" ] || return 1
+    rookd_pid=$(cat "$1" 2>/dev/null) || return 1
+    case ${rookd_pid} in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    kill -0 "${rookd_pid}" 2>/dev/null
+}
+
+rookd_stop_postcmd()
+{
+    # rc.subr waits for the child, but daemon's supervisor removes both
+    # pidfiles just afterwards. Restart must not enter daemon until that
+    # cleanup is done, or the new supervisor can reject the old child pid.
+    # Missing or stale pidfiles from an unclean death are already released.
+    count=0
+    while rookd_pidfile_live "${pidfile}" || rookd_pidfile_live "${supervisor_pidfile}"; do
+        count=$((count + 1))
+        if [ "${count}" -gt 150 ]; then
+            err 1 "rookd: supervisor did not release its pid files"
+        fi
+        sleep 0.1
+    done
 }
 
 run_rc_command "$1"
