@@ -53,9 +53,15 @@ Verified pattern: this is the arrangement rook-test-01 has run since
   verified on rook-test-01 before choosing this: a logger pipeline made
   the child /bin/sh and orphaned rookd on stop, and `-o` without `-H`
   strands the stream in the rotated file.
-- **No reload command:** rookd reloads replaced certificates on its own
-  2s poll; daemon(8) forwards HUP to the child, which has no HUP handler,
-  so a reload alias would kill the service.
+- **Reload:** SIGHUP reloads the configuration directly. Replaced
+  certificates also reload on rookd's 2s poll. There is no `reload` rc
+  alias because daemon(8) forwards that signal to the child as well.
+- **Restart:** after the child exits, `stop_postcmd` waits up to 15
+  seconds while either pidfile names a live process, letting daemon(8)'s
+  supervisor finish cleanup. Missing, unreadable, invalid, or stale
+  pidfiles count as released. This closes the child-exit/supervisor-
+  cleanup race where a new daemon could reject the previous child's
+  still-registered pid and leave the service down.
 - **Rollback:** keep the previous binary as `/usr/local/sbin/rookd.bak`;
   stop, swap, start. `install` is atomic on the same filesystem, so the
   running path never sees a partial binary.
