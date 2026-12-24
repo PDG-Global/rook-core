@@ -108,9 +108,26 @@ pub async fn issue_site(
     certificates: Arc<CertificateStore>,
     trust: Arc<TrustPolicy>,
 ) -> Result<(), anyhow::Error> {
+    issue_site_with_dns(site, state, certificates, trust, None, DNS01_SETTLE).await
+}
+
+/// How long to let a presented TXT record settle before telling the CA
+/// to check. Authoritative providers converge in seconds.
+const DNS01_SETTLE: Duration = Duration::from_secs(3);
+
+/// issue_site with the DNS-01 seams exposed: tests inject a provider
+/// and zero the settle delay.
+pub(crate) async fn issue_site_with_dns(
+    site: SiteConfig,
+    state: Arc<AppState>,
+    certificates: Arc<CertificateStore>,
+    trust: Arc<TrustPolicy>,
+    dns_override: Option<Arc<dyn crate::dns::DnsProvider>>,
+    dns01_settle: Duration,
+) -> Result<(), anyhow::Error> {
     match timeout(
         ATTEMPT_DEADLINE,
-        issue_site_inner(site, state, certificates, trust),
+        issue_site_inner(site, state, certificates, trust, dns_override, dns01_settle),
     )
     .await
     {
@@ -124,11 +141,26 @@ async fn issue_site_inner(
     state: Arc<AppState>,
     certificates: Arc<CertificateStore>,
     trust: Arc<TrustPolicy>,
+    dns_override: Option<Arc<dyn crate::dns::DnsProvider>>,
+    dns01_settle: Duration,
 ) -> Result<(), anyhow::Error> {
     let acme = site
         .acme
         .as_ref()
         .ok_or_else(|| anyhow!("ACME is not configured for this site"))?;
+    let dns_provider: Option<Arc<dyn crate::dns::DnsProvider>> = match acme.challenge {
+        crate::config::AcmeChallenge::Http01 => None,
+        crate::config::AcmeChallenge::Dns01 => Some(match dns_override {
+            Some(provider) => provider,
+            None => {
+                let dns = acme
+                    .dns
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("ACME dns-01 requires a dns provider config"))?;
+                Arc::new(crate::dns::CloudflareDns::new(dns)?)
+            }
+        }),
+    };
     if site.hosts.is_empty() {
         bail!("cannot issue an ACME certificate without configured hosts");
     }
@@ -145,45 +177,84 @@ async fn issue_site_inner(
         .await
         .context("could not create ACME order")?;
     let mut registered = RegisteredChallenges::new(Arc::clone(&state));
+    let mut presented = PresentedRecords::new(dns_provider.clone());
 
-    {
-        let mut authorizations = order.authorizations();
-        while let Some(result) = authorizations.next().await {
-            let mut authorization = result.context("could not retrieve ACME authorization")?;
-            match authorization.status {
-                AuthorizationStatus::Valid => continue,
-                AuthorizationStatus::Pending => {}
-                status => bail!("unexpected ACME authorization status: {status:?}"),
-            }
+    // Every presented TXT record is deleted on EVERY outcome — success,
+    // CA rejection, or a local error — so a failed run never leaks
+    // challenge values into the zone.
+    let challenge_result = async {
+        {
+            let mut authorizations = order.authorizations();
+            while let Some(result) = authorizations.next().await {
+                let mut authorization = result.context("could not retrieve ACME authorization")?;
+                match authorization.status {
+                    AuthorizationStatus::Valid => continue,
+                    AuthorizationStatus::Pending => {}
+                    status => bail!("unexpected ACME authorization status: {status:?}"),
+                }
 
-            let mut challenge = authorization
-                .challenge(ChallengeType::Http01)
-                .ok_or_else(|| anyhow!("ACME authorization has no HTTP-01 challenge"))?;
-            let host = normalize_host(&challenge.identifier().to_string());
-            if !site
-                .hosts
-                .iter()
-                .any(|configured| normalize_host(configured) == host)
-            {
-                bail!("ACME returned an authorization for unconfigured host {host:?}");
+                let mut challenge = match acme.challenge {
+                    crate::config::AcmeChallenge::Http01 => authorization
+                        .challenge(ChallengeType::Http01)
+                        .ok_or_else(|| anyhow!("ACME authorization has no HTTP-01 challenge"))?,
+                    crate::config::AcmeChallenge::Dns01 => authorization
+                        .challenge(ChallengeType::Dns01)
+                        .ok_or_else(|| anyhow!("ACME authorization has no DNS-01 challenge"))?,
+                };
+                let host = normalize_host(&challenge.identifier().to_string());
+                // A configured wildcard "*.example.com" authorizes as
+                // its base name (RFC 8555 §7.1.4) — compare stripped.
+                if !site.hosts.iter().any(|configured| {
+                    let base = configured.strip_prefix("*.").unwrap_or(configured);
+                    normalize_host(base) == host
+                }) {
+                    bail!("ACME returned an authorization for unconfigured host {host:?}");
+                }
+                match acme.challenge {
+                    crate::config::AcmeChallenge::Http01 => {
+                        let token = challenge.token.clone();
+                        let key_authorization = challenge.key_authorization().as_str().to_owned();
+                        registered.insert(&host, &token, key_authorization)?;
+                        challenge.set_ready().await.with_context(|| {
+                            format!("could not start HTTP-01 challenge for {host}")
+                        })?;
+                    }
+                    crate::config::AcmeChallenge::Dns01 => {
+                        let provider = dns_provider
+                            .as_ref()
+                            .ok_or_else(|| anyhow!("ACME dns-01 has no provider"))?;
+                        let record_name = format!("_acme-challenge.{host}");
+                        let dns_value = challenge.key_authorization().dns_value();
+                        let handle = provider
+                            .present(&record_name, &dns_value)
+                            .await
+                            .with_context(|| {
+                                format!("could not present TXT record {record_name}")
+                            })?;
+                        presented.records.push(handle);
+                        if !dns01_settle.is_zero() {
+                            sleep(dns01_settle).await;
+                        }
+                        challenge.set_ready().await.with_context(|| {
+                            format!("could not start DNS-01 challenge for {host}")
+                        })?;
+                    }
+                }
             }
-            let token = challenge.token.clone();
-            let key_authorization = challenge.key_authorization().as_str().to_owned();
-            registered.insert(&host, &token, key_authorization)?;
-            challenge
-                .set_ready()
-                .await
-                .with_context(|| format!("could not start HTTP-01 challenge for {host}"))?;
         }
-    }
 
-    let status = order
-        .poll_ready(&RetryPolicy::default())
-        .await
-        .context("ACME order did not become ready")?;
-    if status != OrderStatus::Ready {
-        bail!("unexpected ACME order status: {status:?}");
+        let status = order
+            .poll_ready(&RetryPolicy::default())
+            .await
+            .context("ACME order did not become ready")?;
+        if status != OrderStatus::Ready {
+            bail!("unexpected ACME order status: {status:?}");
+        }
+        Ok(())
     }
+    .await;
+    presented.cleanup().await;
+    challenge_result?;
 
     let private_key = order
         .finalize()
@@ -523,6 +594,73 @@ impl RegisteredChallenges {
     }
 }
 
+/// TXT records presented for DNS-01, cleaned up on every outcome —
+/// including the outcomes where the issuance future itself is dropped
+/// (the attempt deadline, shutdown, a reload aborting the site task):
+/// the records must not pile up in the zone across retries.
+struct PresentedRecords {
+    provider: Option<Arc<dyn crate::dns::DnsProvider>>,
+    records: Vec<crate::dns::PresentedTxt>,
+}
+
+/// Bound on one cleanup delete, so a hung provider can't wedge the
+/// runtime the guard spawns into.
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
+
+impl PresentedRecords {
+    fn new(provider: Option<Arc<dyn crate::dns::DnsProvider>>) -> Self {
+        Self {
+            provider,
+            records: Vec::new(),
+        }
+    }
+
+    async fn cleanup(&mut self) {
+        let Some(provider) = &self.provider else {
+            return;
+        };
+        for record in self.records.drain(..) {
+            // A failed delete never masks the issuance outcome; the
+            // record is a 60-second TTL TXT, and the warn carries
+            // enough to find it.
+            if let Err(error) = provider.cleanup(record).await {
+                warn!(%error, "could not delete ACME DNS-01 TXT record");
+            }
+        }
+    }
+}
+
+impl Drop for PresentedRecords {
+    fn drop(&mut self) {
+        let Some(provider) = &self.provider else {
+            return;
+        };
+        if self.records.is_empty() {
+            return;
+        }
+        // The normal path drains the records through cleanup() first,
+        // so anything still here belongs to a dropped future. The
+        // deletes outlive the cancelled issuance as spawned tasks.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            warn!(
+                count = self.records.len(),
+                "ACME DNS-01 records left in the zone: no runtime to delete them"
+            );
+            return;
+        };
+        for record in self.records.drain(..) {
+            let provider = Arc::clone(provider);
+            handle.spawn(async move {
+                if let Err(error) =
+                    tokio::time::timeout(CLEANUP_TIMEOUT, provider.cleanup(record)).await
+                {
+                    warn!(%error, "could not delete ACME DNS-01 TXT record after drop");
+                }
+            });
+        }
+    }
+}
+
 impl Drop for RegisteredChallenges {
     fn drop(&mut self) {
         for (host, token) in self.challenges.drain(..) {
@@ -792,6 +930,8 @@ PBU0gcD3kQT2VvHSYVcBmgMTfj5wcNOajJLtTQfhA5bdHDnZ2u5586JTMyuM7va5\n\
                 state_dir: directory.to_path_buf(),
                 trusted_root: PathBuf::new(),
                 renew_before_days: 30,
+                challenge: crate::config::AcmeChallenge::Http01,
+                dns: None,
             }),
             hosts: vec!["example.com".to_owned(), "api.example.com".to_owned()],
             root: None,
@@ -900,6 +1040,76 @@ PBU0gcD3kQT2VvHSYVcBmgMTfj5wcNOajJLtTQfhA5bdHDnZ2u5586JTMyuM7va5\n\
     }
 
     #[cfg(unix)]
+    /// The cancelled-issuance path: a PresentedRecords dropped without
+    /// cleanup() spawns bounded deletes for every presented record.
+    #[tokio::test]
+    async fn dropped_presented_records_spawn_their_deletes() {
+        use crate::dns::{DnsProvider, PresentedTxt};
+        use std::future::Future;
+        use std::pin::Pin;
+
+        struct RecordingProvider {
+            deleted: tokio::sync::mpsc::UnboundedSender<String>,
+        }
+
+        impl DnsProvider for RecordingProvider {
+            fn present<'a>(
+                &'a self,
+                _name: &'a str,
+                _value: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<PresentedTxt, anyhow::Error>> + Send + 'a>>
+            {
+                Box::pin(async { unreachable!("the guard test never presents") })
+            }
+            fn cleanup<'a>(
+                &'a self,
+                record: PresentedTxt,
+            ) -> Pin<Box<dyn Future<Output = Result<(), anyhow::Error>> + Send + 'a>> {
+                Box::pin(async move {
+                    self.deleted.send(record.record_id).unwrap();
+                    Ok(())
+                })
+            }
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let provider: Arc<dyn DnsProvider> = Arc::new(RecordingProvider { deleted: tx });
+        {
+            let mut records = PresentedRecords::new(Some(Arc::clone(&provider)));
+            records.records.push(PresentedTxt {
+                zone_id: "z1".to_owned(),
+                record_id: "r1".to_owned(),
+            });
+            records.records.push(PresentedTxt {
+                zone_id: "z1".to_owned(),
+                record_id: "r2".to_owned(),
+            });
+            // Dropped here without cleanup() — the cancelled future.
+        }
+        let first = timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("delete did not happen after drop")
+            .unwrap();
+        let second = timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("delete did not happen after drop")
+            .unwrap();
+        let mut deleted = [first, second];
+        deleted.sort();
+        assert_eq!(deleted, ["r1", "r2"]);
+
+        // The normal path drains through cleanup() and Drop is a no-op.
+        let mut records = PresentedRecords::new(Some(provider));
+        records.records.push(PresentedTxt {
+            zone_id: "z1".to_owned(),
+            record_id: "r3".to_owned(),
+        });
+        records.cleanup().await;
+        drop(records);
+        assert_eq!(rx.recv().await.unwrap(), "r3");
+        assert!(rx.try_recv().is_err(), "no delete may fire twice");
+    }
+
     #[test]
     fn prunes_stale_versions_but_keeps_active_and_previous_keys() {
         let directory = tempfile::tempdir().unwrap();

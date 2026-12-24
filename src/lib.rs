@@ -23,6 +23,7 @@ pub mod acme;
 pub mod body;
 pub mod certificates;
 pub mod config;
+pub mod dns;
 pub mod framing;
 pub mod health;
 pub mod io;
