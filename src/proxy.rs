@@ -723,6 +723,43 @@ impl AsyncWrite for UpstreamStream {
     }
 }
 
+/// TLS-wrap a WebSocket upstream connection when the route's upstream
+/// is https (#17's policy applies to tunnels exactly as to pooled
+/// HTTP connections): the same per-upstream trust, the same server-name
+/// override semantics — an override chooses WHAT is checked, never
+/// WHETHER — and no cleartext fallback on failure. Plain http bases
+/// pass through unchanged, the same explicit-config choice as #17.
+async fn ws_upstream_tls(
+    stream: TcpStream,
+    base: &Uri,
+    view: &ConfigView,
+) -> Result<UpstreamStream, ProxyError> {
+    if base.scheme_str() != Some("https") {
+        return Ok(UpstreamStream::Plain(stream));
+    }
+    let Some(policy) = view.upstream_tls_policy(base) else {
+        return Err(ProxyError::BadGateway);
+    };
+    let name = match &policy.server_name {
+        Some(name) => name.clone(),
+        None => {
+            let host = base.host().unwrap_or_default();
+            host.strip_prefix('[')
+                .and_then(|host| host.strip_suffix(']'))
+                .unwrap_or(host)
+                .to_owned()
+        }
+    };
+    let Ok(server_name) = rustls::pki_types::ServerName::try_from(name) else {
+        return Err(ProxyError::BadGateway);
+    };
+    let connector = tokio_rustls::TlsConnector::from(policy.client_config);
+    match connector.connect(server_name, stream).await {
+        Ok(stream) => Ok(UpstreamStream::Tls(Box::new(stream))),
+        Err(_) => Err(ProxyError::BadGateway),
+    }
+}
+
 impl tower_service::Service<Uri> for GuardedConnector {
     type Response = TokioIo<EarlyAnswerIo<UpstreamStream>>;
     type Error = BoxError;
@@ -2229,6 +2266,32 @@ impl AppState {
                 return Err(ProxyError::BadGateway);
             }
         }
+        // https upstream (#17 policy): TLS-wrap before any bytes
+        // leave. The handshake shares the connect timeout — a backend
+        // that accepts TCP and never completes TLS must not hold the
+        // tunnel open. Timeout or failure is connect-class: the
+        // upstream never spoke, so it marks down like a refused
+        // connect.
+        let stream = match timeout(
+            config.server.upstream_connect_timeout,
+            ws_upstream_tls(stream, &base, &view),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            result => {
+                self.metrics
+                    .upstream_latency(crate::metrics::UpstreamKind::WebSocket, started.elapsed());
+                self.metrics.upstream_failed();
+                view.health
+                    .mark_down(&base, config.server.upstream_down_cooldown);
+                return match result {
+                    Ok(Ok(_)) => unreachable!("handled above"),
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => Err(ProxyError::Timeout),
+                };
+            }
+        };
         let (mut sender, connection) =
             match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
                 Ok(parts) => parts,
@@ -2391,6 +2454,32 @@ impl AppState {
                 return Err(ProxyError::BadGateway);
             }
         }
+        // https upstream (#17 policy): TLS-wrap before any bytes
+        // leave. The handshake shares the connect timeout — a backend
+        // that accepts TCP and never completes TLS must not hold the
+        // tunnel open. Timeout or failure is connect-class: the
+        // upstream never spoke, so it marks down like a refused
+        // connect.
+        let stream = match timeout(
+            config.server.upstream_connect_timeout,
+            ws_upstream_tls(stream, &base, &view),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            result => {
+                self.metrics
+                    .upstream_latency(crate::metrics::UpstreamKind::WebSocket, started.elapsed());
+                self.metrics.upstream_failed();
+                view.health
+                    .mark_down(&base, config.server.upstream_down_cooldown);
+                return match result {
+                    Ok(Ok(_)) => unreachable!("handled above"),
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => Err(ProxyError::Timeout),
+                };
+            }
+        };
         let (mut sender, connection) =
             match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
                 Ok(parts) => parts,

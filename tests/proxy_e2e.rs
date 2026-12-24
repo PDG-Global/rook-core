@@ -6296,6 +6296,193 @@ async fn spawn_rook_https(upstream: SocketAddr, upstream_tls_settings: &str) -> 
     panic!("rookd failed to start for https-upstream test");
 }
 
+/// A TLS-wrapped WebSocket upstream: completes the TLS handshake with
+/// `cert`, then behaves like the accept-echo family — computes the
+/// Sec-WebSocket-Accept for whatever key arrives, reads CLIENT_BYTES,
+/// answers UPSTREAM_BYTES.
+async fn spawn_tls_ws_echo_upstream(
+    cert: &TestCertificate,
+) -> (SocketAddr, oneshot::Receiver<RequestHead>, TaskGuard) {
+    use rustls::pki_types::pem::PemObject;
+    let certs = vec![cert.certificate.clone()];
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_file(&cert.key_path).unwrap();
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .unwrap();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (request_tx, request_rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        use base64::Engine;
+        use sha1::Digest;
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = acceptor.accept(stream).await.unwrap();
+        let (head, _) = read_head(&mut stream).await;
+        let request = parse_request(head);
+        let key = request.header_values("sec-websocket-key")[0].to_owned();
+        request_tx.send(request).unwrap();
+        let mut digest = sha1::Sha1::new();
+        digest.update(key.as_bytes());
+        digest.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        let accept = base64::engine::general_purpose::STANDARD.encode(digest.finalize());
+        let response = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        let mut received = vec![0; CLIENT_BYTES.len()];
+        timeout(IO_TIMEOUT, stream.read_exact(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, CLIENT_BYTES);
+        stream.write_all(UPSTREAM_BYTES).await.unwrap();
+    });
+    (addr, request_rx, TaskGuard(task))
+}
+
+/// rookd config for a WebSocket route to one https upstream.
+fn wss_upstream_config(
+    addr: SocketAddr,
+    upstream: SocketAddr,
+    upstream_tls_settings: &str,
+) -> String {
+    https_upstream_config(addr, upstream, upstream_tls_settings).replace(
+        &format!("upstreams = [\"https://{upstream}\"]"),
+        &format!("upstreams = [\"https://{upstream}\"]\nwebsocket = true"),
+    )
+}
+
+async fn spawn_rook_wss(upstream: SocketAddr, upstream_tls_settings: &str) -> RookServer {
+    for _ in 0..5 {
+        let addr = free_addr().await;
+        let input = wss_upstream_config(addr, upstream, upstream_tls_settings);
+        let config = Config::parse(&input).unwrap_or_else(|e| panic!("{e:?}\n{input}"));
+        let task = tokio::spawn(async move {
+            server::run(
+                config,
+                std::path::PathBuf::from("rookd.toml"),
+                String::new(),
+            )
+            .await
+            .unwrap();
+        });
+        let deadline = Instant::now() + IO_TIMEOUT;
+        loop {
+            if task.is_finished() {
+                let _ = task.await;
+                break;
+            }
+            if let Ok(Ok(stream)) =
+                timeout(Duration::from_millis(50), TcpStream::connect(addr)).await
+            {
+                drop(stream);
+                return RookServer {
+                    addr,
+                    _task: TaskGuard(task),
+                };
+            }
+            if Instant::now() >= deadline {
+                task.abort();
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+    panic!("rookd failed to start for wss-upstream test");
+}
+
+#[tokio::test]
+async fn websocket_tls_upstream_tunnels_bytes() {
+    let ca = TestCa::new();
+    let cert = ca.issue(BACKEND_NAME, false);
+    let (upstream, request_rx, _guard) = spawn_tls_ws_echo_upstream(&cert).await;
+    // IP-literal URL; server_name supplies the verification name.
+    let server = spawn_rook_wss(upstream, &tls_settings(&ca, Some(BACKEND_NAME), false)).await;
+    let mut stream = TcpStream::connect(server.addr).await.unwrap();
+    stream
+        .write_all(websocket_request("/socket").as_bytes())
+        .await
+        .unwrap();
+    let response = read_response(&mut stream).await;
+    assert_eq!(response.status, 101, "{}", response.raw_head);
+    stream.write_all(CLIENT_BYTES).await.unwrap();
+    let mut received = vec![0; UPSTREAM_BYTES.len()];
+    timeout(IO_TIMEOUT, stream.read_exact(&mut received))
+        .await
+        .expect("timed out reading tunneled upstream bytes over TLS")
+        .unwrap();
+    assert_eq!(received, UPSTREAM_BYTES);
+    // The tunnel really terminated at the TLS upstream.
+    let request = timeout(IO_TIMEOUT, request_rx).await.unwrap().unwrap();
+    assert_eq!(request.header_values("sec-websocket-key"), [WEBSOCKET_KEY]);
+}
+
+/// A backend that accepts TCP and never speaks: the TLS handshake to
+/// it must hit the connect timeout, not hold the tunnel open.
+async fn spawn_blackhole_upstream() -> (SocketAddr, TaskGuard) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                // Hold the socket open, never speak a byte; the task
+                // guard's abort is what closes it.
+                let _stream = stream;
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+    (addr, TaskGuard(task))
+}
+
+#[tokio::test]
+async fn websocket_tls_upstream_hung_handshake_times_out() {
+    let ca = TestCa::new();
+    let (upstream, _guard) = spawn_blackhole_upstream().await;
+    let started = Instant::now();
+    let server = spawn_rook_wss(upstream, &tls_settings(&ca, Some(BACKEND_NAME), false)).await;
+    let mut stream = TcpStream::connect(server.addr).await.unwrap();
+    stream
+        .write_all(websocket_request("/socket").as_bytes())
+        .await
+        .unwrap();
+    let response = read_response(&mut stream).await;
+    assert_eq!(response.status, 504, "{}", response.raw_head);
+    // The connect timeout is 1s in this config: the answer must come
+    // promptly, not after some unbounded handshake wait.
+    assert!(
+        started.elapsed() < IO_TIMEOUT,
+        "hung TLS handshake held the tunnel {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn websocket_tls_upstream_wrong_name_is_refused_no_fallback() {
+    let ca = TestCa::new();
+    // Chain verifies, hostname does not: no tunnel, no cleartext retry.
+    let cert = ca.issue("other.test", false);
+    let (upstream, _request_rx, _guard) = spawn_tls_ws_echo_upstream(&cert).await;
+    let server = spawn_rook_wss(upstream, &tls_settings(&ca, Some(BACKEND_NAME), false)).await;
+    let mut stream = TcpStream::connect(server.addr).await.unwrap();
+    stream
+        .write_all(websocket_request("/socket").as_bytes())
+        .await
+        .unwrap();
+    let response = read_response(&mut stream).await;
+    assert_eq!(response.status, 502, "{}", response.raw_head);
+}
+
 const BACKEND_NAME: &str = "backend.test";
 
 fn tls_settings(ca: &TestCa, server_name: Option<&str>, tls12: bool) -> String {
@@ -7203,6 +7390,17 @@ mod ws_h2 {
                     certificate.key_path.display()
                 ),
             );
+        spawn_ws_h2_rook_input(input, http_addr, https_addr).await
+    }
+
+    /// Spawn from a fully-formed config (used when the default
+    /// http-upstream shape can't express the route, e.g. an https
+    /// upstream).
+    async fn spawn_ws_h2_rook_input(
+        input: String,
+        http_addr: SocketAddr,
+        https_addr: SocketAddr,
+    ) -> HttpsRook {
         let config = Config::parse(&input).unwrap();
         let task = tokio::spawn(async move {
             server::run(
@@ -7411,6 +7609,116 @@ mod ws_h2 {
         let keys = upstream_request.header_values("sec-websocket-key");
         assert_eq!(keys.len(), 1);
         assert_ne!(keys[0], WEBSOCKET_KEY);
+    }
+
+    /// The H2 path TLS-wraps its upstream too: extended CONNECT to a
+    /// route whose upstream is https terminates TLS at the backend
+    /// before the h1 handshake leaves.
+    #[tokio::test]
+    async fn extended_connect_tls_upstream_tunnels_bytes() {
+        let certificate = TestCertificate::generate("example.com");
+        let ca = TestCa::new();
+        let backend_cert = ca.issue(BACKEND_NAME, false);
+        let (upstream, request_rx, _upstream_task) =
+            super::spawn_tls_ws_echo_upstream(&backend_cert).await;
+        let http_addr = free_addr().await;
+        let https_addr = free_addr().await;
+        let input = format!(
+            r#"
+[server]
+listen = "{http_addr}"
+https_listen = "{https_addr}"
+header_read_timeout = 1
+request_timeout = 2
+upstream_connect_timeout = 1
+idle_timeout = 1
+websocket_idle_timeout = 2
+websocket_max_lifetime = 5
+shutdown_drain = 1
+
+[[sites]]
+hosts = ["example.com"]
+tls_cert = "{cert}"
+tls_key = "{key}"
+
+[[sites.routes]]
+prefix = "/"
+upstreams = ["https://{upstream}"]
+websocket = true
+
+{upstream_tls}
+"#,
+            cert = certificate.cert_path.display(),
+            key = certificate.key_path.display(),
+            upstream_tls = tls_settings(&ca, Some(BACKEND_NAME), false),
+        );
+        let rook = spawn_ws_h2_rook_input(input, http_addr, https_addr).await;
+        let mut connection = connect_h2(rook.https_addr, &certificate).await;
+        let (response, mut send) =
+            extended_connect(&mut connection.client, "/ws", Some("websocket")).await;
+        assert_eq!(response.status(), 200);
+        let mut recv = response.into_body();
+        send.send_data(Bytes::from_static(CLIENT_BYTES), false)
+            .unwrap();
+        recv_exact(&mut recv, UPSTREAM_BYTES).await;
+
+        let upstream_request = timeout(IO_TIMEOUT, request_rx).await.unwrap().unwrap();
+        // Absolute-form, with the https scheme the config named.
+        assert_eq!(
+            upstream_request.request_line,
+            format!("GET https://{upstream}/ws HTTP/1.1")
+        );
+        assert_eq!(upstream_request.header_values("upgrade"), ["websocket"]);
+    }
+
+    /// The H2 path's TLS handshake to a hung backend times out too.
+    #[tokio::test]
+    async fn extended_connect_tls_upstream_hung_handshake_times_out() {
+        let certificate = TestCertificate::generate("example.com");
+        let ca = TestCa::new();
+        let (upstream, _guard) = super::spawn_blackhole_upstream().await;
+        let http_addr = free_addr().await;
+        let https_addr = free_addr().await;
+        let input = format!(
+            r#"
+[server]
+listen = "{http_addr}"
+https_listen = "{https_addr}"
+header_read_timeout = 1
+request_timeout = 2
+upstream_connect_timeout = 1
+idle_timeout = 1
+websocket_idle_timeout = 2
+websocket_max_lifetime = 5
+shutdown_drain = 1
+
+[[sites]]
+hosts = ["example.com"]
+tls_cert = "{cert}"
+tls_key = "{key}"
+
+[[sites.routes]]
+prefix = "/"
+upstreams = ["https://{upstream}"]
+websocket = true
+
+{upstream_tls}
+"#,
+            cert = certificate.cert_path.display(),
+            key = certificate.key_path.display(),
+            upstream_tls = tls_settings(&ca, Some(BACKEND_NAME), false),
+        );
+        let rook = spawn_ws_h2_rook_input(input, http_addr, https_addr).await;
+        let mut connection = connect_h2(rook.https_addr, &certificate).await;
+        let started = Instant::now();
+        let (response, _send) =
+            extended_connect(&mut connection.client, "/ws", Some("websocket")).await;
+        assert_eq!(response.status(), 504);
+        assert!(
+            started.elapsed() < IO_TIMEOUT,
+            "hung TLS handshake held the H2 stream {:?}",
+            started.elapsed()
+        );
     }
 
     /// A route without `websocket = true` refuses the extended

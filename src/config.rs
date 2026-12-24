@@ -1564,14 +1564,6 @@ fn parse_route(
         ));
     }
 
-    if raw.websocket && upstreams.iter().any(|u| u.scheme_str() == Some("https")) {
-        // WebSocket over a TLS upstream (wss) is a later phase (#17):
-        // refuse at load rather than half-work.
-        return Err(validation(
-            format!("{base}.upstreams"),
-            "websocket routes do not support https upstreams yet".to_owned(),
-        ));
-    }
     let upstream_tls = validate_upstream_tls(&raw.upstream_tls)
         .map_err(|message| validation(format!("{base}.upstream_tls"), message))?;
 
@@ -2151,14 +2143,15 @@ upstreams = ["http://127.0.0.1"]
     }
 
     #[test]
-    fn websocket_route_refuses_https_upstreams() {
-        // #17: wss is a later phase — refuse at load, never half-work.
+    fn websocket_route_accepts_https_upstreams() {
+        // wss: TLS-wrapped WebSocket tunnels to https upstreams are
+        // supported and ride the same verification policy as #17.
         let config = "[[sites]]\nhosts = ['example.com']\n[[sites.routes]]\nprefix = '/'\nwebsocket = true\nupstreams = ['https://127.0.0.1:8443']\n";
-        let error = Config::parse(config).unwrap_err().to_string();
-        assert!(error.contains("websocket"), "{error}");
-        // Mixed lists are refused too — not just all-https ones.
+        assert!(Config::parse(config).is_ok());
+        // Mixed http/https upstream lists are fine too — TLS applies
+        // per upstream, by scheme.
         let mixed = "[[sites]]\nhosts = ['example.com']\n[[sites.routes]]\nprefix = '/'\nwebsocket = true\nupstreams = ['http://127.0.0.1:8080', 'https://127.0.0.1:8443']\n";
-        assert!(Config::parse(mixed).is_err(), "mixed ws+https must refuse");
+        assert!(Config::parse(mixed).is_ok(), "mixed ws upstreams must parse");
     }
 
     #[test]
