@@ -179,6 +179,18 @@ async fn issue_site_inner(
     let mut registered = RegisteredChallenges::new(Arc::clone(&state));
     let mut presented = PresentedRecords::new(dns_provider.clone());
 
+    // Sweep stale records ONCE per order, before the first present —
+    // never between authorizations: a bare name and its wildcard share
+    // a challenge record name, and a mid-order sweep would delete the
+    // sibling's live record. A failed sweep warns and never blocks.
+    if let Some(provider) = &dns_provider {
+        for name in order_challenge_names(&site.hosts) {
+            if let Err(error) = provider.sweep(&name).await {
+                warn!(%error, record = %name, "could not sweep stale ACME DNS-01 records");
+            }
+        }
+    }
+
     // Every presented TXT record is deleted on EVERY outcome — success,
     // CA rejection, or a local error — so a failed run never leaks
     // challenge values into the zone.
@@ -651,10 +663,16 @@ impl Drop for PresentedRecords {
         for record in self.records.drain(..) {
             let provider = Arc::clone(provider);
             handle.spawn(async move {
-                if let Err(error) =
-                    tokio::time::timeout(CLEANUP_TIMEOUT, provider.cleanup(record)).await
-                {
-                    warn!(%error, "could not delete ACME DNS-01 TXT record after drop");
+                match tokio::time::timeout(CLEANUP_TIMEOUT, provider.cleanup(record)).await {
+                    // A refused delete logs as clearly as a timed-out
+                    // one — silence here is how zones accumulate junk.
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        warn!(%error, "provider refused ACME DNS-01 TXT delete after drop")
+                    }
+                    Err(error) => {
+                        warn!(%error, "could not delete ACME DNS-01 TXT record after drop")
+                    }
                 }
             });
         }
@@ -667,6 +685,25 @@ impl Drop for RegisteredChallenges {
             self.state.acme_challenges.remove(&host, &token);
         }
     }
+}
+
+/// The distinct challenge record names one order touches: a bare
+/// name and its wildcard share `_acme-challenge.<base>`, so the
+/// once-per-order sweep must deduplicate or it would delete a
+/// sibling authorization's live record.
+fn order_challenge_names(hosts: &[String]) -> Vec<String> {
+    let mut names = hosts
+        .iter()
+        .map(|host| {
+            format!(
+                "_acme-challenge.{}",
+                host.strip_prefix("*.").unwrap_or(host)
+            )
+        })
+        .collect::<Vec<_>>();
+    names.sort();
+    names.dedup();
+    names
 }
 
 fn normalize_host(host: &str) -> String {
@@ -1040,6 +1077,24 @@ PBU0gcD3kQT2VvHSYVcBmgMTfj5wcNOajJLtTQfhA5bdHDnZ2u5586JTMyuM7va5\n\
     }
 
     #[cfg(unix)]
+    #[test]
+    fn order_challenge_names_dedupes_bare_and_wildcard() {
+        // One order covering a name and its wildcard sweeps exactly
+        // one record name — the case a per-authorization sweep would
+        // break.
+        assert_eq!(
+            order_challenge_names(&["example.com".to_owned(), "*.example.com".to_owned()]),
+            ["_acme-challenge.example.com"]
+        );
+        assert_eq!(
+            order_challenge_names(&["example.com".to_owned(), "www.example.com".to_owned()]),
+            [
+                "_acme-challenge.example.com",
+                "_acme-challenge.www.example.com"
+            ]
+        );
+    }
+
     /// The cancelled-issuance path: a PresentedRecords dropped without
     /// cleanup() spawns bounded deletes for every presented record.
     #[tokio::test]
@@ -1069,6 +1124,12 @@ PBU0gcD3kQT2VvHSYVcBmgMTfj5wcNOajJLtTQfhA5bdHDnZ2u5586JTMyuM7va5\n\
                     self.deleted.send(record.record_id).unwrap();
                     Ok(())
                 })
+            }
+            fn sweep<'a>(
+                &'a self,
+                _name: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<(), anyhow::Error>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
             }
         }
 

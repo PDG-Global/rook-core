@@ -45,6 +45,15 @@ use crate::config::AcmeDnsConfig;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Presented records carry this comment, and the sweep deletes only
+/// records carrying it — nothing a foreign client or an operator put
+/// at the name is touched.
+const RECORD_TAG: &str = "rook-acme";
+
+/// The sweep deletes only tagged records OLDER than this, so a record
+/// another run or node presented moments ago survives.
+const SWEEP_MIN_AGE: Duration = Duration::from_secs(600);
+
 /// A presented TXT record, held for deletion once the CA has checked.
 pub struct PresentedTxt {
     pub(crate) zone_id: String,
@@ -72,6 +81,12 @@ pub trait DnsProvider: Send + Sync {
     fn cleanup<'a>(
         &'a self,
         record: PresentedTxt,
+    ) -> Pin<Box<dyn Future<Output = Result<(), anyhow::Error>> + Send + 'a>>;
+    /// Delete every TXT record at `name` — the safety net for deletes
+    /// cut off at shutdown or refused earlier. Runs before presenting.
+    fn sweep<'a>(
+        &'a self,
+        name: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), anyhow::Error>> + Send + 'a>>;
 }
 
@@ -115,6 +130,10 @@ struct Zone {
 #[derive(Deserialize)]
 struct Record {
     id: String,
+    #[serde(default)]
+    comment: Option<String>,
+    #[serde(default)]
+    modified_on: Option<String>,
 }
 
 impl CloudflareDns {
@@ -256,6 +275,7 @@ impl DnsProvider for CloudflareDns {
                 "name": name,
                 "content": value,
                 "ttl": 60,
+                "comment": RECORD_TAG,
             });
             let record: Record = self
                 .call(
@@ -286,6 +306,60 @@ impl DnsProvider for CloudflareDns {
                     None,
                 )
                 .await?;
+            Ok(())
+        })
+    }
+
+    fn sweep<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), anyhow::Error>> + Send + 'a>> {
+        Box::pin(async move {
+            let zone_id = self
+                .find_zone(name.strip_prefix("_acme-challenge.").unwrap_or(name))
+                .await?;
+            let records: Vec<Record> = self
+                .call(
+                    Method::GET,
+                    &format!(
+                        "{}/zones/{zone_id}/dns_records?type=TXT&name={name}",
+                        self.base_url
+                    ),
+                    None,
+                )
+                .await?;
+            let cutoff = time::OffsetDateTime::now_utc() - SWEEP_MIN_AGE;
+            for record in records {
+                // Only our own records, and only ones old enough that
+                // no in-flight run can still be using them. Anything
+                // unreadable is kept — deleting is the irreversible
+                // direction.
+                if record.comment.as_deref() != Some(RECORD_TAG) {
+                    continue;
+                }
+                let stale = record
+                    .modified_on
+                    .as_deref()
+                    .and_then(|stamp| {
+                        time::OffsetDateTime::parse(
+                            stamp,
+                            &time::format_description::well_known::Rfc3339,
+                        )
+                        .ok()
+                    })
+                    .is_some_and(|modified| modified < cutoff);
+                if !stale {
+                    continue;
+                }
+                let record_id = checked_id(record.id, "record")?;
+                let _: serde_json::Value = self
+                    .call(
+                        Method::DELETE,
+                        &format!("{}/zones/{zone_id}/dns_records/{record_id}", self.base_url),
+                        None,
+                    )
+                    .await?;
+            }
             Ok(())
         })
     }
@@ -353,7 +427,19 @@ mod tests {
                         let mut parts = request_line.split_whitespace();
                         let method = parts.next().unwrap_or("");
                         let path = parts.next().unwrap_or("");
-                        let response = if method == "GET" && path.starts_with("/zones?name=") {
+                        let response = if method == "GET" && path.contains("/dns_records?") {
+                            let now = time::OffsetDateTime::now_utc();
+                            let fresh = now
+                                .format(&time::format_description::well_known::Rfc3339)
+                                .unwrap();
+                            let old_stamp = (now - time::Duration::hours(1))
+                                .format(&time::format_description::well_known::Rfc3339)
+                                .unwrap();
+                            format!(
+                                r#"{{"success":true,"errors":[],"result":[{{"id":"stale1","comment":"rook-acme","modified_on":"{old_stamp}"}},{{"id":"fresh1","comment":"rook-acme","modified_on":"{fresh}"}},{{"id":"foreign1","modified_on":"{old_stamp}"}}]}}"#
+                            )
+                            .leak()
+                        } else if method == "GET" && path.starts_with("/zones?name=") {
                             let name = path.trim_start_matches("/zones?name=");
                             if name == "example.com" {
                                 r#"{"success":true,"errors":[],"result":[{"id":"zone1"}]}"#
@@ -414,6 +500,7 @@ mod tests {
         assert_eq!(body["type"], "TXT");
         assert_eq!(body["name"], "_acme-challenge.www.example.com");
         assert_eq!(body["content"], "digest-value");
+        assert_eq!(body["comment"], "rook-acme");
     }
 
     #[tokio::test]
@@ -429,6 +516,27 @@ mod tests {
             .unwrap();
         let seen = mock.seen.lock().unwrap().clone();
         assert_eq!(seen[0], "DELETE /zones/zone1/dns_records/rec1 HTTP/1.1 ");
+    }
+
+    #[tokio::test]
+    async fn sweep_lists_and_deletes_every_stale_record() {
+        let mock = MockApi::start();
+        let provider = CloudflareDns::new(&config(&format!("http://{}", mock.addr))).unwrap();
+        provider.sweep("_acme-challenge.example.com").await.unwrap();
+        let seen = mock.seen.lock().unwrap().clone();
+        assert_eq!(seen[0], "GET /zones?name=example.com HTTP/1.1 ");
+        assert_eq!(
+            seen[1],
+            "GET /zones/zone1/dns_records?type=TXT&name=_acme-challenge.example.com HTTP/1.1 "
+        );
+        // Only the tagged, old record is deleted — a fresh one from an
+        // in-flight run and a foreign record are left alone.
+        assert_eq!(seen[2], "DELETE /zones/zone1/dns_records/stale1 HTTP/1.1 ");
+        assert_eq!(
+            seen.len(),
+            3,
+            "no fresh or foreign record may be deleted: {seen:?}"
+        );
     }
 
     #[tokio::test]
