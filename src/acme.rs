@@ -113,7 +113,7 @@ pub async fn issue_site(
 
 /// How long to let a presented TXT record settle before telling the CA
 /// to check. Authoritative providers converge in seconds.
-const DNS01_SETTLE: Duration = Duration::from_secs(3);
+const DNS01_SETTLE: Duration = Duration::from_secs(30);
 
 /// issue_site with the DNS-01 seams exposed: tests inject a provider
 /// and zero the settle delay.
@@ -1086,6 +1086,11 @@ PBU0gcD3kQT2VvHSYVcBmgMTfj5wcNOajJLtTQfhA5bdHDnZ2u5586JTMyuM7va5\n\
         assert!(publish_certificate(&site, "invalid certificate", TEST_PRIVATE_KEY).is_err());
         assert_eq!(fs::read_link(&current).unwrap(), second_target);
         validate_certificate_pair(&certificate_path, &key_path).unwrap();
+    }
+
+    #[test]
+    fn dns01_settle_defaults_to_thirty_seconds() {
+        assert_eq!(DNS01_SETTLE, Duration::from_secs(30));
     }
 
     #[cfg(unix)]
