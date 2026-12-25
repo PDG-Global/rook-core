@@ -1606,6 +1606,62 @@ async fn header_read_timeout_closes_silent_connection() {
 }
 
 #[tokio::test]
+async fn header_deadline_is_shared_by_first_byte_and_header_read() {
+    let (upstream, mut request_rx, _upstream_task) = spawn_recording_upstream().await;
+    let rook = spawn_rook(&[upstream], "header_read_timeout = 1", "").await;
+    let mut stream = TcpStream::connect(rook.addr).await.unwrap();
+    let started = Instant::now();
+    sleep(Duration::from_millis(700)).await;
+    stream.write_all(b"G").await.unwrap();
+    sleep(Duration::from_millis(700)).await;
+    let _ = stream
+        .write_all(b"ET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        .await;
+    assert_connection_closed(&mut stream).await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(800),
+        "connection closed before the overall deadline: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1800),
+        "stages each received their own timeout: {elapsed:?}"
+    );
+    assert!(request_rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn header_deadline_is_shared_by_tls_and_header_read() {
+    let certificate = TestCertificate::generate("example.com");
+    let (upstream, mut request_rx, _upstream_task) = spawn_recording_upstream().await;
+    let rook = spawn_https_rook(upstream, &certificate, "header_read_timeout = 1").await;
+    let config = tls_client_config(&[&certificate], TLS13_VERSIONS, &[b"http/1.1"]);
+    let started = Instant::now();
+    let stream = TcpStream::connect(rook.https_addr).await.unwrap();
+    sleep(Duration::from_millis(700)).await;
+    let server_name = rustls::pki_types::ServerName::try_from("example.com").unwrap();
+    let mut stream = TlsConnector::from(config)
+        .connect(server_name, stream)
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(700)).await;
+    let _ = stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        .await;
+    assert_connection_closed(&mut stream).await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(800),
+        "connection closed before the overall deadline: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1800),
+        "TLS and header stages each received their own timeout: {elapsed:?}"
+    );
+    assert!(request_rx.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn trusted_proxy_rejects_repeated_cf_and_combines_forwarded_for_safely() {
     let (upstream, mut request_rx, _upstream_task) = spawn_recording_upstream().await;
     let rook = spawn_rook(
