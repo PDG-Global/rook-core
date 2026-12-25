@@ -322,13 +322,13 @@ async fn run_http(state: Arc<AppState>) -> Result<()> {
     // Boot snapshot: listen addresses, timeouts and the drain budget are
     // refuse-listed for reload (#14); this task's values cannot change.
     let boot = state.config_snapshot();
+    let shutdown = shutdown_signal()?;
+    tokio::pin!(shutdown);
     let listener = TcpListener::bind(boot.server.listen)
         .await
         .with_context(|| format!("could not bind {}", boot.server.listen))?;
     info!(listen = %boot.server.listen, "Rook HTTP is listening");
 
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
@@ -449,6 +449,8 @@ async fn run_https(state: Arc<AppState>, world: crate::reload::SharedHttpsWorld)
     // Boot snapshot: listen addresses, timeouts and the drain budget are
     // refuse-listed for reload (#14); this task's values cannot change.
     let boot = state.config_snapshot();
+    let shutdown = shutdown_signal()?;
+    tokio::pin!(shutdown);
     let listen = boot
         .server
         .https_listen
@@ -458,8 +460,6 @@ async fn run_https(state: Arc<AppState>, world: crate::reload::SharedHttpsWorld)
         .with_context(|| format!("could not bind {listen}"))?;
     info!(%listen, "Rook HTTPS is listening");
 
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
     let mut reload = interval(Duration::from_secs(2));
     let mut connections = JoinSet::new();
     loop {
@@ -754,17 +754,19 @@ async fn drain(connections: &mut JoinSet<()>, state: &AppState, duration: Durati
 }
 
 #[cfg(unix)]
-async fn shutdown_signal() -> std::io::Result<()> {
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = std::io::Result<()>>> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        result = tokio::signal::ctrl_c() => result,
-        _ = terminate.recv() => Ok(()),
-    }
+    Ok(async move {
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    })
 }
 
 #[cfg(not(unix))]
-async fn shutdown_signal() -> std::io::Result<()> {
-    tokio::signal::ctrl_c().await
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = std::io::Result<()>>> {
+    Ok(tokio::signal::ctrl_c())
 }
 
 #[cfg(test)]
@@ -786,5 +788,20 @@ mod tests {
             accept_retry_delay(&io::Error::from_raw_os_error(24)),
             Some(Duration::from_millis(100))
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigterm_is_registered_before_the_future_is_polled() {
+        let shutdown = super::shutdown_signal().expect("register SIGTERM");
+        let status = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .expect("raise SIGTERM");
+        assert!(status.success());
+        tokio::time::timeout(Duration::from_secs(1), shutdown)
+            .await
+            .expect("SIGTERM future did not resolve")
+            .expect("shutdown failed");
     }
 }
