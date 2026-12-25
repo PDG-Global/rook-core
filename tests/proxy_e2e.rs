@@ -5512,7 +5512,7 @@ async fn uppercase_and_trailing_dot_sni_still_match_the_client_auth_host() {
             &client.cert_path.display().to_string(),
             "--key",
             &client.key_path.display().to_string(),
-            "https://EXAMPLE.COM./",
+            &format!("https://EXAMPLE.COM.:{}", port),
         ])
         .output()
         .await

@@ -303,7 +303,7 @@ fn publish_certificate(
     let staged = (|| -> Result<(), anyhow::Error> {
         atomic_write(&key_path, private_key.as_bytes())?;
         atomic_write(&certificate_path, certificate.as_bytes())?;
-        validate_certificate_pair(&certificate_path, &key_path)
+        validate_certificate_pair(&certificate_path, &key_path, &site.hosts)
             .context("ACME returned an invalid certificate/private key pair")
     })();
     if let Err(error) = staged {
@@ -849,7 +849,7 @@ fn certificate_needs_renewal(
     renew_before: Duration,
     now: SystemTime,
 ) -> bool {
-    if validate_certificate_pair(certificate_path, key_path).is_err() {
+    if validate_certificate_pair(certificate_path, key_path, hosts).is_err() {
         return true;
     }
     let contents = match fs::read(certificate_path) {
@@ -1066,7 +1066,7 @@ PBU0gcD3kQT2VvHSYVcBmgMTfj5wcNOajJLtTQfhA5bdHDnZ2u5586JTMyuM7va5\n\
         publish_certificate(&site, TEST_CERTIFICATE, TEST_PRIVATE_KEY).unwrap();
 
         let (certificate_path, key_path) = acme_certificate_paths(&site).unwrap();
-        validate_certificate_pair(&certificate_path, &key_path).unwrap();
+        validate_certificate_pair(&certificate_path, &key_path, &site.hosts).unwrap();
         let current = directory.path().join("example.com/current");
         assert!(
             fs::symlink_metadata(&current)
@@ -1081,11 +1081,11 @@ PBU0gcD3kQT2VvHSYVcBmgMTfj5wcNOajJLtTQfhA5bdHDnZ2u5586JTMyuM7va5\n\
         let second_target = fs::read_link(&current).unwrap();
         assert_ne!(first_target, second_target);
         assert_ne!(first_version, fs::canonicalize(&current).unwrap());
-        validate_certificate_pair(&certificate_path, &key_path).unwrap();
+        validate_certificate_pair(&certificate_path, &key_path, &site.hosts).unwrap();
 
         assert!(publish_certificate(&site, "invalid certificate", TEST_PRIVATE_KEY).is_err());
         assert_eq!(fs::read_link(&current).unwrap(), second_target);
-        validate_certificate_pair(&certificate_path, &key_path).unwrap();
+        validate_certificate_pair(&certificate_path, &key_path, &site.hosts).unwrap();
     }
 
     #[test]

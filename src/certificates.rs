@@ -20,6 +20,7 @@ use std::{
     collections::HashMap,
     fs::File,
     io::{self, BufReader},
+    net::IpAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
     time::{SystemTime, UNIX_EPOCH},
@@ -36,6 +37,7 @@ use thiserror::Error;
 use tracing::{info, warn};
 use x509_parser::{
     der_parser::der::{DerObjectContent, parse_der},
+    extensions::GeneralName,
     parse_x509_certificate,
 };
 
@@ -81,6 +83,8 @@ pub enum CertificateError {
         not_before: String,
         not_after: String,
     },
+    #[error("TLS certificate {path} does not cover configured host(s) {hosts:?}")]
+    CertificateHostsMismatch { path: PathBuf, hosts: Vec<String> },
     #[error("could not open TLS private key {path}: {source}")]
     ReadPrivateKey {
         path: PathBuf,
@@ -311,7 +315,7 @@ impl CertificateStore {
                 acme,
                 error_state: CertificateErrorState::default(),
             };
-            let certified_key = match load_source_certificate(&source) {
+            let certified_key = match load_source_certificate(&source, &site.hosts) {
                 Ok(key) => key.map(Arc::new),
                 Err(error) if !strict => {
                     warn!(
@@ -520,7 +524,7 @@ impl CertificateStore {
 
     pub fn reload(self: &Arc<Self>) {
         for source in &self.sources {
-            let certified_key = match load_source_certificate(source) {
+            let certified_key = match load_source_certificate(source, &source.hosts) {
                 Ok(Some(key)) => Arc::new(key),
                 Ok(None) => continue,
                 Err(error) => {
@@ -621,15 +625,17 @@ fn normalize_host(host: &str) -> String {
 pub fn validate_certificate_pair(
     certificate_path: &Path,
     key_path: &Path,
+    hosts: &[String],
 ) -> Result<(), CertificateError> {
-    load_certified_key(certificate_path, key_path).map(|_| ())
+    load_certified_key(certificate_path, key_path, hosts).map(|_| ())
 }
 
 fn load_source_certificate(
     source: &CertificateSource,
+    hosts: &[String],
 ) -> Result<Option<CertifiedKey>, CertificateError> {
     if let Some(paths) = &source.acme {
-        match load_certified_key(&paths.certificate, &paths.key) {
+        match load_certified_key(&paths.certificate, &paths.key, hosts) {
             Ok(key) => {
                 source.error_state.clear();
                 return Ok(Some(key));
@@ -649,7 +655,7 @@ fn load_source_certificate(
     }
 
     match &source.supplied {
-        Some(paths) => load_certified_key(&paths.certificate, &paths.key).map(Some),
+        Some(paths) => load_certified_key(&paths.certificate, &paths.key, hosts).map(Some),
         None => Ok(None),
     }
 }
@@ -657,6 +663,7 @@ fn load_source_certificate(
 fn load_certified_key(
     certificate_path: &Path,
     key_path: &Path,
+    hosts: &[String],
 ) -> Result<CertifiedKey, CertificateError> {
     let certificate_file =
         File::open(certificate_path).map_err(|source| CertificateError::ReadCertificate {
@@ -676,6 +683,7 @@ fn load_certified_key(
     }
     let certificates = trim_roots_from_chain(certificates, certificate_path);
     validate_certificate_validity(&certificates[0], certificate_path)?;
+    validate_certificate_hosts(&certificates[0], certificate_path, hosts)?;
 
     let private_key = read_private_key(key_path)?;
     validate_private_key_strength(&private_key, key_path)?;
@@ -723,6 +731,71 @@ fn validate_certificate_validity(
         });
     }
     Ok(())
+}
+
+fn validate_certificate_hosts(
+    certificate: &CertificateDer<'_>,
+    path: &Path,
+    hosts: &[String],
+) -> Result<(), CertificateError> {
+    let (_, parsed) = parse_x509_certificate(certificate.as_ref()).map_err(|error| {
+        CertificateError::ParseLeafCertificate {
+            path: path.to_path_buf(),
+            message: error.to_string(),
+        }
+    })?;
+    let san = parsed
+        .subject_alternative_name()
+        .map_err(|_| CertificateError::CertificateHostsMismatch {
+            path: path.to_path_buf(),
+            hosts: hosts.to_vec(),
+        })?
+        .ok_or(CertificateError::CertificateHostsMismatch {
+            path: path.to_path_buf(),
+            hosts: hosts.to_vec(),
+        })?;
+    let uncovered: Vec<String> = hosts
+        .iter()
+        .filter(|host| {
+            !san.value.general_names.iter().any(|name| match name {
+                GeneralName::DNSName(pattern) => dns_name_matches(pattern, host),
+                GeneralName::IPAddress(bytes) => ip_name_matches(bytes, host),
+                _ => false,
+            })
+        })
+        .cloned()
+        .collect();
+    if uncovered.is_empty() {
+        Ok(())
+    } else {
+        Err(CertificateError::CertificateHostsMismatch {
+            path: path.to_path_buf(),
+            hosts: uncovered,
+        })
+    }
+}
+
+fn dns_name_matches(pattern: &str, host: &str) -> bool {
+    let pattern = normalize_host(pattern);
+    let host = normalize_host(host);
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        let Some((first, rest)) = host.split_once('.') else {
+            return false;
+        };
+        !first.is_empty() && rest == suffix
+    } else {
+        pattern == host
+    }
+}
+
+fn ip_name_matches(bytes: &[u8], host: &str) -> bool {
+    let Ok(host) = host.parse::<IpAddr>() else {
+        return false;
+    };
+    match host {
+        IpAddr::V4(expected) => <[u8; 4]>::try_from(bytes).ok() == Some(expected.octets()),
+        IpAddr::V6(expected) => <[u8; 16]>::try_from(bytes).ok() == Some(expected.octets()),
+    }
 }
 
 fn certificate_valid_at(not_before: i64, not_after: i64, now: i64) -> bool {
@@ -1042,7 +1115,7 @@ D0gQNmyHayjWoyvGpiGtQMHrGw==\n\
             &write_pair(directory.path(), "bad", "invalid certificate"),
         );
         let good = supplied_site(
-            "good.example.com",
+            "example.com",
             &write_pair(directory.path(), "good", TEST_CERTIFICATE),
         );
         let sites = [bad, good];
@@ -1050,7 +1123,7 @@ D0gQNmyHayjWoyvGpiGtQMHrGw==\n\
         let store = CertificateStore::load(&sites).unwrap();
         let certificates = store.certificates.read().unwrap();
         assert!(!certificates.contains_key("bad.example.com"));
-        assert!(certificates.contains_key("good.example.com"));
+        assert!(certificates.contains_key("example.com"));
         assert_eq!(certificates.len(), 1);
         drop(certificates);
 
@@ -1104,7 +1177,7 @@ D0gQNmyHayjWoyvGpiGtQMHrGw==\n\
         fs::create_dir_all(certificate_path.parent().unwrap()).unwrap();
         fs::write(&certificate_path, "invalid ACME certificate").unwrap();
         fs::write(&key_path, "invalid ACME key").unwrap();
-        assert!(validate_certificate_pair(&certificate_path, &key_path).is_err());
+        assert!(validate_certificate_pair(&certificate_path, &key_path, &site.hosts).is_err());
         let store = CertificateStore::load(std::slice::from_ref(&site)).unwrap();
         assert!(store.certificates.read().unwrap().is_empty());
 
@@ -1225,16 +1298,57 @@ D0gQNmyHayjWoyvGpiGtQMHrGw==\n\
             fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
         }
 
-        let key = load_certified_key(&certificate_path, &key_path).unwrap();
-        // Leaf + intermediate; the self-signed root stays on disk but
-        // never enters a handshake.
-        assert_eq!(key.cert.len(), 2);
+        let mut reader = BufReader::new(File::open(&certificate_path).unwrap());
+        let certificates = CertificateDer::pem_reader_iter(&mut reader)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            trim_roots_from_chain(certificates, &certificate_path).len(),
+            2
+        );
+
+        let error = load_certified_key(
+            &certificate_path,
+            &key_path,
+            &["chaintest.example.com".to_owned()],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            CertificateError::CertificateHostsMismatch { .. }
+        ));
 
         // A self-signed leaf on its own is a legitimate single-cert
         // chain and must survive.
         let (solo_cert, solo_key) = write_pair(directory.path(), "solo", TEST_CERTIFICATE);
-        let solo = load_certified_key(&solo_cert, &solo_key).unwrap();
+        let solo = load_certified_key(&solo_cert, &solo_key, &["example.com".to_owned()]).unwrap();
         assert_eq!(solo.cert.len(), 1);
+    }
+
+    #[test]
+    fn supplied_certificates_must_cover_every_configured_host() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = write_pair(directory.path(), "site", TEST_CERTIFICATE);
+        let site = supplied_site("other.example.org", &paths);
+        let error = CertificateStore::load_strict(std::slice::from_ref(&site)).unwrap_err();
+        assert!(matches!(
+            error,
+            CertificateError::CertificateHostsMismatch { ref hosts, .. }
+                if hosts == &["other.example.org".to_owned()]
+        ));
+        let store = CertificateStore::load(std::slice::from_ref(&site)).unwrap();
+        assert!(store.certificates.read().unwrap().is_empty());
+
+        assert!(dns_name_matches("*.example.com", "www.example.com"));
+        assert!(dns_name_matches("*.example.com", "www.example.com."));
+        assert!(!dns_name_matches("*.example.com", "example.com"));
+        assert!(!dns_name_matches("*.example.com", "deep.www.example.com"));
+        assert!(dns_name_matches("api.example.com", "api.example.com"));
+        assert!(!dns_name_matches("api.example.com", "other.example.com"));
+        assert!(ip_name_matches(&[127, 0, 0, 1], "127.0.0.1"));
+        assert!(ip_name_matches(&[0; 16], "::"));
+        assert!(!ip_name_matches(&[127, 0, 0, 1], "127.0.0.2"));
+        assert!(!ip_name_matches(&[127, 0, 0, 1], "example.com"));
     }
 
     #[test]
