@@ -3588,6 +3588,169 @@ mod early_answer_tests {
         ));
         assert!(!reset_for_request_head(true, false, b"upload body bytes"));
     }
+
+    const ONE_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    const TWO_RESPONSES: &[u8] =
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+
+    struct ScriptedIo {
+        response: std::io::Cursor<Vec<u8>>,
+        writes: usize,
+        fail_second_write: bool,
+        first_response_ready: bool,
+        second_response_ready: bool,
+        read_waker: Option<std::task::Waker>,
+    }
+
+    impl ScriptedIo {
+        fn new(connection: usize) -> Self {
+            Self {
+                response: std::io::Cursor::new(if connection == 0 {
+                    TWO_RESPONSES.to_vec()
+                } else {
+                    ONE_RESPONSE.to_vec()
+                }),
+                writes: 0,
+                fail_second_write: connection == 0,
+                first_response_ready: false,
+                second_response_ready: connection != 0,
+                read_waker: None,
+            }
+        }
+    }
+
+    impl AsyncRead for ScriptedIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            buffer: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            let position = this.response.position() as usize;
+            let response = this.response.get_ref();
+            let available = if !this.first_response_ready {
+                0
+            } else if this.second_response_ready {
+                response.len()
+            } else {
+                ONE_RESPONSE.len()
+            };
+            let count = buffer.remaining().min(available.saturating_sub(position));
+            if count > 0 {
+                buffer.put_slice(&response[position..position + count]);
+                this.response.set_position((position + count) as u64);
+            } else if position < response.len() {
+                this.read_waker = Some(context.waker().clone());
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for ScriptedIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+            buffer: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let this = self.get_mut();
+            let write = this.writes;
+            this.writes += 1;
+            if write == 0 {
+                this.first_response_ready = true;
+                if let Some(waker) = this.read_waker.take() {
+                    waker.wake();
+                }
+            }
+            if this.fail_second_write && write == 1 {
+                this.second_response_ready = true;
+                if let Some(waker) = this.read_waker.take() {
+                    waker.wake();
+                }
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "scripted pooled write failure",
+                )));
+            }
+            Poll::Ready(Ok(buffer.len()))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl hyper_util::client::legacy::connect::Connection for EarlyAnswerIo<ScriptedIo> {
+        fn connected(&self) -> hyper_util::client::legacy::connect::Connected {
+            hyper_util::client::legacy::connect::Connected::new()
+        }
+    }
+
+    #[derive(Clone)]
+    struct ScriptedConnector {
+        connections: Arc<AtomicUsize>,
+    }
+
+    impl tower_service::Service<Uri> for ScriptedConnector {
+        type Response = TokioIo<EarlyAnswerIo<ScriptedIo>>;
+        type Error = Infallible;
+        type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+        fn poll_ready(&mut self, _context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _uri: Uri) -> Self::Future {
+            let connection = self.connections.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok(TokioIo::new(EarlyAnswerIo::new(ScriptedIo::new(
+                connection,
+            )))))
+        }
+    }
+
+    #[tokio::test]
+    async fn pooled_requests_rearm_early_answer_write_handling() {
+        let connections = Arc::new(AtomicUsize::new(0));
+        let client: Client<ScriptedConnector, Full<Bytes>> = Client::builder(TokioExecutor::new())
+            .build(ScriptedConnector {
+                connections: Arc::clone(&connections),
+            });
+
+        let request = |path: &str| {
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("http://scripted{path}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        };
+
+        let response = client.request(request("/first")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap();
+        assert!(body.to_bytes().is_empty());
+
+        let error = client
+            .request(request("/second"))
+            .await
+            .expect_err("the pooled write failure must not be swallowed");
+        assert!(format!("{error:?}").contains("BrokenPipe"));
+
+        let response = client.request(request("/second")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap();
+        assert!(body.to_bytes().is_empty());
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+    }
 }
 
 #[cfg(test)]
