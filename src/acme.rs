@@ -213,13 +213,13 @@ async fn issue_site_inner(
                         .challenge(ChallengeType::Dns01)
                         .ok_or_else(|| anyhow!("ACME authorization has no DNS-01 challenge"))?,
                 };
-                let host = normalize_host(&challenge.identifier().to_string());
-                // A configured wildcard "*.example.com" authorizes as
-                // its base name (RFC 8555 §7.1.4) — compare stripped.
-                if !site.hosts.iter().any(|configured| {
-                    let base = configured.strip_prefix("*.").unwrap_or(configured);
-                    normalize_host(base) == host
-                }) {
+                let (host, wildcard) =
+                    authorization_identifier(&challenge.identifier().to_string());
+                if !site
+                    .hosts
+                    .iter()
+                    .any(|configured| authorization_matches(configured, &host, wildcard))
+                {
                     bail!("ACME returned an authorization for unconfigured host {host:?}");
                 }
                 match acme.challenge {
@@ -706,6 +706,18 @@ fn order_challenge_names(hosts: &[String]) -> Vec<String> {
     names
 }
 
+fn authorization_identifier(identifier: &str) -> (String, bool) {
+    let wildcard = identifier.starts_with("*.");
+    let base = identifier.strip_prefix("*.").unwrap_or(identifier);
+    (normalize_host(base), wildcard)
+}
+
+fn authorization_matches(configured: &str, host: &str, wildcard: bool) -> bool {
+    let configured_wildcard = configured.starts_with("*.");
+    let base = configured.strip_prefix("*.").unwrap_or(configured);
+    configured_wildcard == wildcard && normalize_host(base) == host
+}
+
 fn normalize_host(host: &str) -> String {
     host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
 }
@@ -1093,6 +1105,42 @@ PBU0gcD3kQT2VvHSYVcBmgMTfj5wcNOajJLtTQfhA5bdHDnZ2u5586JTMyuM7va5\n\
                 "_acme-challenge.www.example.com"
             ]
         );
+        assert_eq!(
+            order_challenge_names(&["*.example.com".to_owned()]),
+            ["_acme-challenge.example.com"]
+        );
+    }
+
+    #[test]
+    fn authorization_matching_preserves_wildcard_kind() {
+        assert_eq!(
+            authorization_identifier("*.Example.COM."),
+            ("example.com".to_owned(), true)
+        );
+        assert_eq!(
+            authorization_identifier("Example.COM."),
+            ("example.com".to_owned(), false)
+        );
+
+        assert!(authorization_matches("example.com", "example.com", false));
+        assert!(authorization_matches("*.example.com", "example.com", true));
+        assert!(!authorization_matches("example.com", "example.com", true));
+        assert!(!authorization_matches(
+            "*.example.com",
+            "example.com",
+            false
+        ));
+        assert!(!authorization_matches(
+            "*.example.com",
+            "a.b.example.com",
+            true
+        ));
+        assert!(!authorization_matches(
+            "example.com",
+            "a.b.example.com",
+            false
+        ));
+        assert!(!authorization_matches("*.other.com", "example.com", true));
     }
 
     /// The cancelled-issuance path: a PresentedRecords dropped without
