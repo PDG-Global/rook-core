@@ -32,7 +32,7 @@ use rustls::server::Acceptor as TlsClientHelloAcceptor;
 use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinSet,
-    time::{interval, sleep, timeout},
+    time::{Instant, interval, sleep, timeout},
 };
 use tokio_rustls::LazyConfigAcceptor;
 use tracing::{debug, info, warn};
@@ -386,12 +386,13 @@ fn spawn_http_connection(
     let boot = state.config_snapshot();
     let max_header_bytes = boot.server.max_header_bytes;
     let header_read_timeout = boot.server.header_read_timeout;
+    let header_deadline = Instant::now() + header_read_timeout;
     let idle_timeout = boot.server.idle_timeout;
     let _strikes = state.strikes_global();
     connections.spawn(async move {
         let _permit = permit;
         let _gauge = gauge;
-        if !ready_for_http(&stream, header_read_timeout).await {
+        if !ready_for_http(&stream, remaining_header_time(header_deadline)).await {
             debug!(%peer, "Connection closed before sending a complete first byte");
             return;
         }
@@ -423,7 +424,7 @@ fn spawn_http_connection(
         builder
             .max_buf_size(max_header_bytes)
             .max_headers(100)
-            .header_read_timeout(header_read_timeout)
+            .header_read_timeout(remaining_header_time(header_deadline))
             .timer(TokioTimer::new());
         let connection = builder.serve_connection(io, service).with_upgrades();
         tokio::pin!(connection);
@@ -542,12 +543,13 @@ fn spawn_https_connection(
     let boot = state.config_snapshot();
     let max_header_bytes = boot.server.max_header_bytes;
     let header_read_timeout = boot.server.header_read_timeout;
+    let header_deadline = Instant::now() + header_read_timeout;
     let idle_timeout = boot.server.idle_timeout;
     let strikes = state.strikes_global();
     connections.spawn(async move {
         let _permit = permit;
         let _gauge = gauge;
-        if !ready_for_http(&stream, header_read_timeout).await {
+        if !ready_for_http(&stream, remaining_header_time(header_deadline)).await {
             debug!(%peer, "HTTPS connection closed before its first byte");
             return;
         }
@@ -556,7 +558,7 @@ fn spawn_https_connection(
         // the site's CA file), chosen by server name before the
         // handshake completes.
         let accepted = match timeout(
-            header_read_timeout,
+            remaining_header_time(header_deadline),
             LazyConfigAcceptor::new(TlsClientHelloAcceptor::default(), stream),
         )
         .await
@@ -585,7 +587,12 @@ fn spawn_https_connection(
             .and_then(|name| certificates.client_auth_config(name));
         let client_auth_chosen = auth_config.is_some();
         let server_config = auth_config.unwrap_or_else(|| default_config.clone());
-        let stream = match timeout(header_read_timeout, accepted.into_stream(server_config)).await {
+        let stream = match timeout(
+            remaining_header_time(header_deadline),
+            accepted.into_stream(server_config),
+        )
+        .await
+        {
             Ok(Ok(stream)) => stream,
             Ok(Err(error)) => {
                 debug!(%peer, error = %error, "TLS handshake failed");
@@ -670,7 +677,7 @@ fn spawn_https_connection(
             .http1()
             .max_buf_size(max_header_bytes)
             .max_headers(100)
-            .header_read_timeout(header_read_timeout)
+            .header_read_timeout(remaining_header_time(header_deadline))
             .timer(TokioTimer::new());
         builder
             .http2()
@@ -715,6 +722,10 @@ fn accept_retry_delay(error: &std::io::Error) -> Option<Duration> {
 
 fn canonical_peer(peer: std::net::SocketAddr) -> std::net::SocketAddr {
     std::net::SocketAddr::new(peer.ip().to_canonical(), peer.port())
+}
+
+fn remaining_header_time(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
 }
 
 async fn ready_for_http(stream: &TcpStream, duration: Duration) -> bool {
