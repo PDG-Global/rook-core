@@ -172,6 +172,7 @@ struct Inner {
     upstream_latency_sum_micros: [AtomicU64; 2],
     acme_renewals_ok: AtomicU64,
     acme_renewals_failed: AtomicU64,
+    acme_renewal_failure_streaks: Mutex<std::collections::HashMap<String, u64>>,
     /// Strike trackers to pull counters from at scrape time, labelled
     /// by scope (`global` or a site host). Registered once per tracker
     /// at startup.
@@ -318,13 +319,19 @@ impl Metrics {
     }
 
     /// An ACME issuance/renewal attempt finished.
-    pub fn acme_renewal(&self, success: bool) {
+    pub fn acme_renewal(&self, host: &str, success: bool) {
         let counter = if success {
             &self.inner.acme_renewals_ok
         } else {
             &self.inner.acme_renewals_failed
         };
         counter.fetch_add(1, Ordering::Relaxed);
+        let mut streaks = lock_recover(&self.inner.acme_renewal_failure_streaks);
+        if success {
+            streaks.insert(host.to_owned(), 0);
+        } else {
+            *streaks.entry(host.to_owned()).or_insert(0) += 1;
+        }
     }
 
     /// Pull this tracker's strike/ban counters into every scrape under
@@ -491,6 +498,20 @@ impl Metrics {
             inner.acme_renewals_failed.load(Ordering::Relaxed)
         );
 
+        out.push_str("# HELP rook_acme_renewal_consecutive_failures Consecutive ACME issuance/renewal failures, reset on success.\n# TYPE rook_acme_renewal_consecutive_failures gauge\n");
+        let streaks = lock_recover(&inner.acme_renewal_failure_streaks);
+        let mut hosts: Vec<&String> = streaks.keys().collect();
+        hosts.sort();
+        for host in hosts {
+            let _ = writeln!(
+                out,
+                "rook_acme_renewal_consecutive_failures{{host=\"{}\"}} {}",
+                escape_label(host),
+                streaks[host]
+            );
+        }
+        drop(streaks);
+
         let _ = writeln!(
             out,
             "# HELP rook_tunnels_active Open WebSocket tunnels.\n# TYPE rook_tunnels_active gauge\nrook_tunnels_active {tunnels_active}"
@@ -637,8 +658,8 @@ mod tests {
             metrics.response(502);
             metrics.tls_handshake_failed();
             metrics.upstream_failed();
-            metrics.acme_renewal(true);
-            metrics.acme_renewal(false);
+            metrics.acme_renewal("example.com", true);
+            metrics.acme_renewal("example.com", false);
 
             let rendered = metrics.render(3);
             assert!(rendered.contains("rook_connections_accepted_total{listener=\"http\"} 2"));
@@ -653,6 +674,9 @@ mod tests {
             assert!(rendered.contains("rook_upstream_failures_total 1"));
             assert!(rendered.contains("rook_acme_renewals_total{result=\"success\"} 1"));
             assert!(rendered.contains("rook_acme_renewals_total{result=\"failure\"} 1"));
+            assert!(
+                rendered.contains("rook_acme_renewal_consecutive_failures{host=\"example.com\"} 1")
+            );
             assert!(rendered.contains("rook_tunnels_active 3"));
         }
 
@@ -661,6 +685,23 @@ mod tests {
             metrics
                 .render(0)
                 .contains("rook_connections_active{listener=\"http\"} 0")
+        );
+    }
+
+    #[test]
+    fn acme_failure_streaks_are_per_host_and_reset_on_success() {
+        let metrics = Metrics::default();
+        metrics.acme_renewal("example.com", false);
+        metrics.acme_renewal("example.com", false);
+        metrics.acme_renewal("example.org", false);
+        metrics.acme_renewal("example.com", true);
+        metrics.acme_renewal("example.org", false);
+        let rendered = metrics.render(0);
+        assert!(
+            rendered.contains("rook_acme_renewal_consecutive_failures{host=\"example.com\"} 0")
+        );
+        assert!(
+            rendered.contains("rook_acme_renewal_consecutive_failures{host=\"example.org\"} 2")
         );
     }
 

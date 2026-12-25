@@ -501,11 +501,11 @@ pub async fn run_site(
             match result {
                 Ok(()) => {
                     failures = 0;
-                    state.metrics.acme_renewal(true);
+                    state.metrics.acme_renewal(&site.hosts[0], true);
                 }
                 Err(error) => {
                     failures = failures.saturating_add(1);
-                    state.metrics.acme_renewal(false);
+                    state.metrics.acme_renewal(&site.hosts[0], false);
                     next_check = retry_delay(failures);
                     warn!(
                         hosts = ?site.hosts,
