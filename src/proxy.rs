@@ -1062,6 +1062,7 @@ struct UpstreamPermits {
 
 struct ProxyHttp {
     request: Request<RequestBody>,
+    downstream_version: http::Version,
     downstream_http1: bool,
     permits: UpstreamPermits,
     activity: Option<ActivityGuard>,
@@ -1871,8 +1872,9 @@ impl AppState {
         // The downstream protocol, before prepare_request rewrites the
         // version for the upstream: HTTP/1.x has no stream reset, so an
         // early upstream answer ends a large upload differently than h2.
+        let downstream_version = request.version();
         let downstream_http1 = matches!(
-            request.version(),
+            downstream_version,
             http::Version::HTTP_10 | http::Version::HTTP_11
         );
         let (request, upload_tracker) = prepare_request(
@@ -1909,6 +1911,7 @@ impl AppState {
         } else {
             self.proxy_http(ProxyHttp {
                 request,
+                downstream_version,
                 downstream_http1,
                 permits,
                 upstream: base.clone(),
@@ -1965,6 +1968,7 @@ impl AppState {
     async fn proxy_http(&self, input: ProxyHttp) -> ProxyResult {
         let ProxyHttp {
             request,
+            downstream_version,
             downstream_http1,
             permits,
             activity,
@@ -2198,6 +2202,7 @@ impl AppState {
         };
         let mut response = map_response(
             response,
+            downstream_version,
             config.server.idle_timeout,
             Some(permits),
             activity,
@@ -2351,6 +2356,7 @@ impl AppState {
                 .insert(ProxiedUpstream(authority.to_string()));
             return Ok(map_response(
                 response,
+                http::Version::HTTP_11,
                 config.server.idle_timeout,
                 Some(upstream_permits),
                 activity,
@@ -2397,7 +2403,14 @@ impl AppState {
         response
             .extensions_mut()
             .insert(ProxiedUpstream(authority.to_string()));
-        Ok(map_response(response, idle, None, None, &preserve_upstream))
+        Ok(map_response(
+            response,
+            http::Version::HTTP_11,
+            idle,
+            None,
+            None,
+            &preserve_upstream,
+        ))
     }
 
     /// RFC 8441 (#16): validate, dial the upstream with a classic h1
@@ -3349,12 +3362,14 @@ fn valid_websocket_upgrade(headers: &HeaderMap, key: &str) -> bool {
 
 fn map_response(
     response: Response<Incoming>,
+    downstream_version: http::Version,
     idle: Duration,
     upstream_permits: Option<UpstreamPermits>,
     activity: Option<ActivityGuard>,
     preserve_upstream: &[http::HeaderName],
 ) -> Response<ResponseBody> {
     let (mut parts, body) = response.into_parts();
+    parts.version = downstream_version;
     // Disclosure headers come off every response, including a 101: they
     // are not framing, so the switching-protocols exception below does
     // not cover them. A site only keeps the ones it explicitly named.
