@@ -1129,6 +1129,19 @@ async fn forwards_normalized_path_original_query_host_and_direct_client_ip() {
 }
 
 #[tokio::test]
+async fn upstream_http10_does_not_change_the_downstream_version() {
+    let (upstream, _request_rx, _upstream_task) = spawn_capture_upstream(
+        "HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_owned(),
+    )
+    .await;
+    let rook = spawn_rook(&[upstream], "", "").await;
+    let response = send_request(rook.addr, "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n").await;
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"ok");
+    assert!(response.raw_head.starts_with("HTTP/1.1 200 OK\r\n"));
+}
+
+#[tokio::test]
 async fn strips_upstream_disclosure_headers_by_default() {
     let (upstream, _request_rx, _upstream_task) = spawn_capture_upstream(
         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nServer: SimpleHTTP/0.6 Python/3.12.15\r\nX-Powered-By: PHP/8.1\r\nX-Upstream: kept\r\nConnection: close\r\n\r\nok".to_owned(),
