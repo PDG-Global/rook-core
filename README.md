@@ -2,7 +2,7 @@
 
 Rook is a security-first Rust HTTP reverse proxy and load balancer. The daemon and crate are named `rookd`.
 
-**Status:** Phase 2 development. This build supports HTTP/1.1 plaintext, HTTP/1.1 and HTTP/2 over TLS, supplied certificates with hot reload, and ACME HTTP-01 issuance and renewal. ACME issuance has been validated against the Let's Encrypt production endpoint (a smoke certificate was issued for a disposable domain in November 2026); ACME renewal has not yet been exercised. Do not deploy this build in production.
+**Status:** 1.0. Rook supports HTTP/1.1 plaintext, HTTP/1.1 and HTTP/2 over TLS, WebSockets over HTTP/1.1 and extended CONNECT over HTTP/2, HTTPS and secure WebSocket upstreams, supplied certificates with hot reload, and ACME HTTP-01 and Cloudflare DNS-01 issuance and renewal. Wildcard hosts and certificates are supported with DNS-01 or a supplied certificate. Let's Encrypt production issuance and forced reissuance have been exercised; the timed renewal trigger has not yet fired in production and will be observed in the first renewal window.
 
 ## Build and verify
 
@@ -104,9 +104,9 @@ prefix = "/"
 upstreams = ["http://127.0.0.1:9000"]
 ```
 
-ACME orders cover only configured hosts and use HTTP-01. Account credentials are stored in `state_dir/account.json`. Validated certificate/key pairs are staged in `state_dir/<first-host>/versions/<id>/` and published by atomically replacing the `<first-host>/current` symlink. Only the active version and one previous version are retained, and publication directories are fsynced. State directories use mode `0700` and files `0600` on Unix; existing directories with looser permissions are rejected. A supplied certificate/key pair is used only while no valid ACME pair exists. HTTP challenges are served before configured-host HTTP-to-HTTPS redirects. Renewals use daily expiry and exact-SAN checks, a five-minute attempt deadline, and capped jittered backoff; failures keep the last valid certificate.
+ACME orders cover only configured hosts and use HTTP-01 by default or DNS-01 when configured. Account credentials are stored in `state_dir/account.json`. Validated certificate/key pairs are staged in `state_dir/<first-host>/versions/<id>/` and published by atomically replacing the `<first-host>/current` symlink. Only the active version and one previous version are retained, and publication directories are fsynced. State directories use mode `0700` and files `0600` on Unix; existing directories with looser permissions are rejected. A supplied certificate/key pair is used only while no valid ACME pair exists. HTTP challenges are served before configured-host HTTP-to-HTTPS redirects. DNS-01 records settle for 30 seconds per authorization before validation and are deleted on success, failure and cancellation. Renewals use daily expiry and exact-SAN checks, a five-minute attempt deadline, and capped jittered backoff; failures keep the last valid certificate.
 
-The default directory is Let's Encrypt production. Use the staging URL above for tests. `trusted_root` is required and is the only root set used for that ACME connection; no public roots are compiled into Rook. Document how this file is updated when the CA changes roots.
+The default directory is Let's Encrypt production. Use the staging URL above for tests. `trusted_root` is required and is the only root set used for that ACME connection. HTTPS upstreams always trust the compiled-in Mozilla roots; a route's `ca_file` adds roots and does not remove the public ones. The Cloudflare DNS provider uses the Mozilla roots unless its `ca_file` replaces them. Document how the ACME root file is updated when the CA changes roots.
 
 ## Configuration reference
 
@@ -146,7 +146,7 @@ Unknown fields are rejected. Durations are integer seconds and all limits/timeou
 
 ### `[[sites]]`
 
-- `hosts` (required): nonempty list of DNS names or IPv4 literals. Names are case-insensitive, normalized to lowercase, and cannot contain ports or wildcards. Every host must be unique across the configuration.
+- `hosts` (required): nonempty list of DNS names or IPv4 literals. Names are case-insensitive, normalized to lowercase, and cannot contain ports. A strict leading `*.example.com` wildcard is accepted with at least two labels after the prefix, only with DNS-01 or a supplied certificate. Wildcards match exactly one label, exact hosts win, and wildcard/concrete-host overlaps are refused.
 - `routes`: at least one `[[sites.routes]]` block; required unless `root` is set. Longest matching path prefix wins.
 - `root`: optional absolute directory path. When set, the site serves static files from that directory instead of proxying; `routes` must then be empty. GET and HEAD only; `index.html` is served for directories; there is no directory listing. Every path segment is re-validated at the file layer (no dot segments, dotfiles, `~`/`.bak` leftovers, or stray `%`/`\`/control bytes), and the resolved path is canonicalized and required to stay under the root, so symlinks cannot escape it. Files larger than 4 MiB are refused. Content types come from a closed extension set with `X-Content-Type-Options: nosniff`; unknown extensions are `application/octet-stream`.
 - `tls_cert`, `tls_key`: optional supplied certificate chain and private key paths. They must be provided as a pair.
@@ -156,10 +156,11 @@ Unknown fields are rejected. Durations are integer seconds and all limits/timeou
 ### `[[sites.routes]]`
 
 - `prefix` (required): path prefix beginning with `/`, unique within the site. Prefixes use the same normalization as request paths, so `/%61dmin` becomes `/admin`. `/api` matches `/api` and `/api/x`, not `/apix`. The matched prefix is preserved when forwarding.
-- `upstreams` (required): nonempty list of absolute HTTP base URIs. HTTPS upstreams are rejected by `--check` until implemented. Base paths are prepended to the normalized request path; the original query is preserved. Plain HTTP to non-loopback upstreams requires `allow_remote_http = true`.
-- `websocket`: optional, default `false`. Enables HTTP/1.1 WebSocket upgrades.
+- `upstreams` (required): nonempty list of absolute HTTP or HTTPS base URIs. Base paths are prepended to the normalized request path; the original query is preserved. Plain HTTP to non-loopback upstreams requires `allow_remote_http = true`. HTTPS upstream certificate chain and hostname verification is mandatory, including secure WebSocket tunnels; there is no insecure fallback.
+- `websocket`: optional, default `false`. Enables HTTP/1.1 WebSocket upgrades and HTTP/2 extended CONNECT.
 - `origins`: optional, default `[]`. When nonempty, WebSocket requests must have an exactly matching `Origin` URI. Ordinary HTTP requests are not affected.
 - `allow_remote_http`: optional, default `false`. Explicitly permits plaintext HTTP to non-loopback upstreams.
+- `[sites.routes.upstream_tls]`: optional upstream TLS policy. `ca_file` adds trust roots scoped to this route, `server_name` overrides the SNI/certificate verification name, and `tls12 = true` enables TLS 1.2 compatibility (TLS 1.3 is the default).
 - `requests_per_second`, `request_burst`: optional per-route rate-limit overrides.
 
 ### `[sites.acme]`
@@ -171,6 +172,11 @@ Unknown fields are rejected. Durations are integer seconds and all limits/timeou
 | `state_dir` | `"./rookd-acme"` | Account, certificate, and key state directory. |
 | `trusted_root` | required | PEM root used only for this ACME client. |
 | `renew_before_days` | `30` | Renew when expiry is within this many days, from 1 through 60. |
+| `challenge` | `"http-01"` | Challenge type: `"http-01"` or `"dns-01"`. DNS-01 requires `[sites.acme.dns]`. |
+
+### `[sites.acme.dns]`
+
+Cloudflare is the 1.0 DNS provider. `provider = "cloudflare"` is required. `api_token_env` names the environment variable holding a token scoped to DNS edit on only the required zone; the token value never appears in the configuration file or debug output, and rotating it requires a restart. `base_url` is optional and must be HTTPS except for loopback test mocks. `ca_file` is optional and, when set, replaces the compiled-in Mozilla roots for the provider connection. Wildcard hosts are accepted only with this challenge type or a supplied certificate. HTTP-01 wildcard configuration is refused.
 
 ### Runtime blocklist
 
@@ -225,3 +231,9 @@ Guarantees:
 Malformed-request rejects produced inside rookd are logged; hyper-level
 parse rejections (invalid request lines, h2 PROTOCOL_ERROR) are refused
 before the handler runs and are not logged.
+
+## 1.0 upgrade notes
+
+- Run `service rookd restart` for a binary upgrade and allow the brief listener-replacement interval. A request in that window can fail transiently; verify the service and configured names afterward.
+- DNS-01 waits 30 seconds per authorization before validation, so an order covering both a bare name and its wildcard can take about a minute before validation begins. This is deliberate propagation margin, not a hang.
+- HTTP-01 renewals require direct port 80 access from Let's Encrypt. Hosts behind a Cloudflare-only firewall should use DNS-01 instead of opening HTTP permanently.

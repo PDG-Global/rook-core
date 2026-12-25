@@ -1016,6 +1016,7 @@ mod tests {
 
     #[test]
     fn rotate_shifts_numbered_files() {
+        let _serial = ROTATE_TEST_SERIAL.lock().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("access.log");
         std::fs::write(&path, "current").unwrap();
