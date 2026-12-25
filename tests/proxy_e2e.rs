@@ -275,106 +275,27 @@ struct TestCertificate {
 impl TestCertificate {
     fn generate(host: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let cert_path = directory.path().join("certificate.pem");
-        let key_path = directory.path().join("key.pem");
-        let output = std::process::Command::new("openssl")
-            .args([
-                "req", "-x509", "-newkey", "rsa:2048", "-sha256", "-days", "1", "-nodes", "-subj",
-            ])
-            .arg(format!("/CN={host}"))
-            .arg("-addext")
-            .arg(format!("subjectAltName=DNS:{host}"))
-            .arg("-addext")
-            .arg("basicConstraints=critical,CA:FALSE")
-            .arg("-keyout")
-            .arg(&key_path)
-            .arg("-out")
-            .arg(&cert_path)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "openssl failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        let certificate = CertificateDer::from_pem_file(&cert_path).unwrap();
-        Self {
-            _directory: directory,
-            cert_path,
-            key_path,
-            certificate,
-        }
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec![host.to_owned()]).unwrap();
+        Self::from_pem(directory, cert.pem(), signing_key.serialize_pem())
     }
 
     fn generate_expired(host: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![host.to_owned()]).unwrap();
+        params.is_ca = rcgen::IsCa::ExplicitNoCa;
+        params.not_before = time::OffsetDateTime::from_unix_timestamp(1_577_836_800).unwrap();
+        params.not_after = time::OffsetDateTime::from_unix_timestamp(1_609_459_200).unwrap();
+        let signing_key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&signing_key).unwrap();
+        Self::from_pem(directory, cert.pem(), signing_key.serialize_pem())
+    }
+
+    fn from_pem(directory: tempfile::TempDir, certificate_pem: String, key_pem: String) -> Self {
         let cert_path = directory.path().join("certificate.pem");
         let key_path = directory.path().join("key.pem");
-        let csr_path = directory.path().join("request.csr");
-        let output = std::process::Command::new("openssl")
-            .args([
-                "req", "-new", "-newkey", "rsa:2048", "-sha256", "-nodes", "-subj",
-            ])
-            .arg(format!("/CN={host}"))
-            .arg("-addext")
-            .arg(format!("subjectAltName=DNS:{host}"))
-            .arg("-keyout")
-            .arg(&key_path)
-            .arg("-out")
-            .arg(&csr_path)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "openssl CSR failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        let new_certs = directory.path().join("newcerts");
-        std::fs::create_dir(&new_certs).unwrap();
-        let index = directory.path().join("index.txt");
-        let serial = directory.path().join("serial");
-        std::fs::write(&index, "").unwrap();
-        std::fs::write(&serial, "01\n").unwrap();
-        let ca_config = directory.path().join("ca.cnf");
-        std::fs::write(
-            &ca_config,
-            format!(
-                "[ ca ]\ndefault_ca = testca\n[ testca ]\ndatabase = {}\nnew_certs_dir = {}\nserial = {}\ndefault_md = sha256\ncopy_extensions = copy\npolicy = policy\n[ policy ]\ncommonName = supplied\n",
-                index.display(),
-                new_certs.display(),
-                serial.display()
-            ),
-        )
-        .unwrap();
-        let output = std::process::Command::new("openssl")
-            .args(["ca", "-selfsign", "-keyfile"])
-            .arg(&key_path)
-            .arg("-in")
-            .arg(&csr_path)
-            .arg("-out")
-            .arg(&cert_path)
-            .args([
-                "-startdate",
-                "20200101000000Z",
-                "-enddate",
-                "20210101000000Z",
-                "-config",
-            ])
-            .arg(&ca_config)
-            .arg("-batch")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "openssl expired certificate failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        std::fs::write(&cert_path, certificate_pem).unwrap();
+        std::fs::write(&key_path, key_pem).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -4678,175 +4599,50 @@ async fn access_log_records_requests_and_never_fails_them() {
 struct TestClientCa {
     _directory: tempfile::TempDir,
     cert_path: std::path::PathBuf,
-    key_path: std::path::PathBuf,
+    issuer: rcgen::CertifiedIssuer<'static, rcgen::KeyPair>,
 }
 
 impl TestClientCa {
     fn generate() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let cert_path = directory.path().join("ca.pem");
-        let key_path = directory.path().join("ca.key");
-        let output = std::process::Command::new("openssl")
-            .args([
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-sha256",
-                "-days",
-                "1",
-                "-nodes",
-                "-subj",
-                "/CN=rook-test-ca",
-            ])
-            .arg("-addext")
-            .arg("basicConstraints=critical,CA:TRUE")
-            .arg("-keyout")
-            .arg(&key_path)
-            .arg("-out")
-            .arg(&cert_path)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "openssl CA failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let issuer =
+            rcgen::CertifiedIssuer::self_signed(params, rcgen::KeyPair::generate().unwrap())
+                .unwrap();
+        std::fs::write(&cert_path, issuer.pem()).unwrap();
         Self {
             _directory: directory,
             cert_path,
-            key_path,
+            issuer,
         }
     }
 
     fn issue(&self, host: &str) -> TestCertificate {
-        let csr = self.csr(host);
-        let cert_path = self._directory.path().join(format!("{host}.pem"));
-        let key_path = self._directory.path().join(format!("{host}.key"));
-        std::fs::rename(self._directory.path().join("req.key"), &key_path).unwrap();
-        let extensions = self._directory.path().join(format!("{host}.ext"));
-        std::fs::write(
-            &extensions,
-            format!(
-                "subjectAltName=DNS:{host}\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=clientAuth\n"
-            ),
-        )
-        .unwrap();
-        let output = std::process::Command::new("openssl")
-            .args(["x509", "-req", "-in"])
-            .arg(&csr)
-            .arg("-CA")
-            .arg(&self.cert_path)
-            .arg("-CAkey")
-            .arg(&self.key_path)
-            .arg("-CAcreateserial")
-            .args(["-days", "1", "-sha256", "-extfile"])
-            .arg(&extensions)
-            .arg("-out")
-            .arg(&cert_path)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "openssl signing failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        self.finish(cert_path, key_path)
+        self.issue_with_validity(host, false)
     }
 
     fn issue_expired(&self, host: &str) -> TestCertificate {
-        let csr = self.csr(host);
-        let cert_path = self._directory.path().join(format!("expired-{host}.pem"));
-        let key_path = self._directory.path().join(format!("expired-{host}.key"));
-        std::fs::rename(self._directory.path().join("req.key"), &key_path).unwrap();
-        let new_certs = self._directory.path().join(format!("newcerts-{host}"));
-        std::fs::create_dir(&new_certs).unwrap();
-        let index = self._directory.path().join(format!("index-{host}.txt"));
-        let serial = self._directory.path().join(format!("serial-{host}.txt"));
-        std::fs::write(&index, "").unwrap();
-        std::fs::write(&serial, "01\n").unwrap();
-        let ca_config = self._directory.path().join(format!("ca-{host}.cnf"));
-        std::fs::write(
-            &ca_config,
-            format!(
-                "[ ca ]\ndefault_ca = testca\n[ testca ]\ndatabase = {}\nnew_certs_dir = {}\nserial = {}\ndefault_md = sha256\ncopy_extensions = copy\npolicy = policy\n[ policy ]\ncommonName = supplied\n",
-                index.display(),
-                new_certs.display(),
-                serial.display()
-            ),
-        )
-        .unwrap();
-        let output = std::process::Command::new("openssl")
-            .args(["ca", "-cert"])
-            .arg(&self.cert_path)
-            .arg("-keyfile")
-            .arg(&self.key_path)
-            .arg("-in")
-            .arg(&csr)
-            .arg("-out")
-            .arg(&cert_path)
-            .args([
-                "-startdate",
-                "20200101000000Z",
-                "-enddate",
-                "20210101000000Z",
-                "-config",
-            ])
-            .arg(&ca_config)
-            .arg("-batch")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "openssl expired certificate failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        self.finish(cert_path, key_path)
+        self.issue_with_validity(host, true)
     }
 
-    fn csr(&self, host: &str) -> std::path::PathBuf {
-        let key_path = self._directory.path().join("req.key");
-        let csr_path = self._directory.path().join("req.csr");
-        let output = std::process::Command::new("openssl")
-            .args([
-                "req", "-new", "-newkey", "rsa:2048", "-sha256", "-nodes", "-subj",
-            ])
-            .arg(format!("/CN={host}"))
-            .arg("-addext")
-            .arg(format!("subjectAltName=DNS:{host}"))
-            .arg("-keyout")
-            .arg(&key_path)
-            .arg("-out")
-            .arg(&csr_path)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "openssl CSR failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        csr_path
-    }
-
-    fn finish(
-        &self,
-        cert_path: std::path::PathBuf,
-        key_path: std::path::PathBuf,
-    ) -> TestCertificate {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    fn issue_with_validity(&self, host: &str, expired: bool) -> TestCertificate {
+        let directory = tempfile::tempdir().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![host.to_owned()]).unwrap();
+        params.is_ca = rcgen::IsCa::ExplicitNoCa;
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        if expired {
+            params.not_before = time::OffsetDateTime::from_unix_timestamp(1_577_836_800).unwrap();
+            params.not_after = time::OffsetDateTime::from_unix_timestamp(1_609_459_200).unwrap();
         }
-        let certificate = CertificateDer::from_pem_file(&cert_path).unwrap();
-        // TestCertificate keeps its own TempDir alive; here the files
-        // live under the CA's TempDir, so share it via the wrapper.
-        TestCertificate {
-            _directory: tempfile::tempdir().unwrap(),
-            cert_path,
-            key_path,
-            certificate,
-        }
+        let signing_key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.signed_by(&signing_key, &self.issuer).unwrap();
+        TestCertificate::from_pem(directory, cert.pem(), signing_key.serialize_pem())
     }
 }
 
@@ -6102,146 +5898,56 @@ async fn sighup_refuses_a_listen_change_by_name() {
 
 // ---- HTTPS upstreams, rook-core#17 ----
 
-/// A tiny CA: self-signed CA:TRUE root + leaf issuance via openssl.
+/// A tiny CA: self-signed CA:TRUE root + leaf issuance via rcgen.
 struct TestCa {
     // Held for Drop: the tempdir must outlive every issuance.
     _directory: tempfile::TempDir,
     cert_pem: std::path::PathBuf,
-    key_pem: std::path::PathBuf,
+    issuer: rcgen::CertifiedIssuer<'static, rcgen::KeyPair>,
 }
 
 impl TestCa {
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let cert_pem = directory.path().join("ca.pem");
-        let key_pem = directory.path().join("ca.key");
-        let output = std::process::Command::new("openssl")
-            .args([
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-sha256",
-                "-days",
-                "2",
-                "-nodes",
-                "-subj",
-                "/CN=rook-test-ca",
-            ])
-            .arg("-addext")
-            .arg("basicConstraints=critical,CA:TRUE")
-            .arg("-keyout")
-            .arg(&key_pem)
-            .arg("-out")
-            .arg(&cert_pem)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "openssl CA failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let issuer =
+            rcgen::CertifiedIssuer::self_signed(params, rcgen::KeyPair::generate().unwrap())
+                .unwrap();
+        std::fs::write(&cert_pem, issuer.pem()).unwrap();
         Self {
             _directory: directory,
             cert_pem,
-            key_pem,
+            issuer,
         }
     }
 
     /// Issue a leaf for `host` (DNS SAN). `expired` backdates validity.
     fn issue(&self, host: &str, expired: bool) -> TestCertificate {
-        self.issue_with_san(&format!("DNS:{host}"), expired)
+        self.issue_with_san(host, expired)
     }
 
     /// Issue a leaf for an IP literal (IP SAN) — the F3 pin shape.
     fn issue_ip(&self, ip: &str) -> TestCertificate {
-        self.issue_with_san(&format!("IP:{ip}"), false)
+        self.issue_with_san(ip, false)
     }
 
     fn issue_with_san(&self, san: &str, expired: bool) -> TestCertificate {
         let directory = tempfile::tempdir().unwrap();
-        let cert_path = directory.path().join("certificate.pem");
-        let key_path = directory.path().join("key.pem");
-        let csr_path = directory.path().join("request.csr");
-        let output = std::process::Command::new("openssl")
-            .args([
-                "req", "-new", "-newkey", "rsa:2048", "-sha256", "-nodes", "-subj",
-            ])
-            .arg(format!("/CN={san}"))
-            .arg("-addext")
-            .arg(format!("subjectAltName={san}"))
-            .arg("-keyout")
-            .arg(&key_path)
-            .arg("-out")
-            .arg(&csr_path)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "openssl CSR failed");
-        let new_certs = directory.path().join("newcerts");
-        std::fs::create_dir(&new_certs).unwrap();
-        let index = directory.path().join("index.txt");
-        let serial = directory.path().join("serial");
-        std::fs::write(&index, "").unwrap();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .subsec_nanos();
-        std::fs::write(&serial, format!("{:08X}\n", nanos)).unwrap();
-        let ca_config = directory.path().join("ca.cnf");
-        std::fs::write(
-            &ca_config,
-            format!(
-                "[ ca ]\ndefault_ca = testca\n[ testca ]\ndatabase = {}\nnew_certs_dir = {}\nserial = {}\ndefault_md = sha256\ncopy_extensions = copy\npolicy = policy\n[ policy ]\ncommonName = supplied\n",
-                index.display(),
-                new_certs.display(),
-                serial.display()
-            ),
-        )
-        .unwrap();
-        let mut args = vec![
-            "ca".to_owned(),
-            "-cert".to_owned(),
-            self.cert_pem.display().to_string(),
-            "-keyfile".to_owned(),
-            self.key_pem.display().to_string(),
-            "-in".to_owned(),
-            csr_path.display().to_string(),
-            "-out".to_owned(),
-            cert_path.display().to_string(),
-            "-config".to_owned(),
-            ca_config.display().to_string(),
-            "-batch".to_owned(),
-        ];
+        let mut params = rcgen::CertificateParams::new(vec![san.to_owned()]).unwrap();
+        params.is_ca = rcgen::IsCa::ExplicitNoCa;
         if expired {
-            args.push("-startdate".to_owned());
-            args.push("20200101000000Z".to_owned());
-            args.push("-enddate".to_owned());
-            args.push("20210101000000Z".to_owned());
-        } else {
-            args.push("-days".to_owned());
-            args.push("1".to_owned());
+            params.not_before = time::OffsetDateTime::from_unix_timestamp(1_577_836_800).unwrap();
+            params.not_after = time::OffsetDateTime::from_unix_timestamp(1_609_459_200).unwrap();
         }
-        let output = std::process::Command::new("openssl")
-            .args(&args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "openssl issue failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        let certificate = CertificateDer::from_pem_file(&cert_path).unwrap();
-        TestCertificate {
-            _directory: directory,
-            cert_path,
-            key_path,
-            certificate,
-        }
+        let signing_key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.signed_by(&signing_key, &self.issuer).unwrap();
+        TestCertificate::from_pem(directory, cert.pem(), signing_key.serialize_pem())
     }
 }
 

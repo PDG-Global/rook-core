@@ -49,6 +49,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 h2 = "0.4"
 base64 = "0.22"
+rcgen = "0.14.7"
 sha1 = "0.10"
 
 [lints.rust]

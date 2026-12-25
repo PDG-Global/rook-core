@@ -966,6 +966,7 @@ dependencies = [
  "libc",
  "memory-stats",
  "pin-project-lite",
+ "rcgen",
  "rustix",
  "rustls",
  "serde",

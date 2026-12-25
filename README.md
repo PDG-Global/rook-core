@@ -17,6 +17,8 @@ cargo audit
 cargo deny check
 ```
 
+The differential smuggling suite requires `caddy` on `PATH` for its comparison run. To run only the Rook assertions on a machine without Caddy, use `ROOK_DIFFERENTIAL_NO_CADDY=1 cargo test --test differential`; the output explicitly marks the Caddy half as skipped.
+
 ### Direct framing fuzzing
 
 The dependency-free `framing-fuzz` target drives `FramingGuardIo` directly, including randomized read/write fragmentation and pending polls. It combines structured HTTP framing seeds with random bytes, truncation, mutation, and request splicing. Inputs are capped at 16 KiB, every poll loop has a finite budget, and pass-through output must remain an exact prefix of the input. The seed corpus covers CL+TE, duplicate and invalid Content-Length, non-exact Transfer-Encoding, chunk and trailer boundaries, keep-alive transitions, bare LF, and request-like headers inside bodies.
